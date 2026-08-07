@@ -5345,8 +5345,28 @@ try {
         if ($userInput.timeZone -eq 'US Mountain Standard Time (Arizona)') {
             $userinput.timeZone = 'US Mountain Standard Time'
         }
-        Set-MailboxRegionalConfiguration -Identity $($newUserProperties.Email) -TimeZone $userinput.timeZone
-        Set-MailboxCalendarConfiguration -Identity $($newUserProperties.Email) -WorkingHoursTimeZone $userinput.timeZone
+
+        $tzMaxRetries = 3
+        $tzRetryIntervalSeconds = 30
+        $tzRetryCount = 0
+        $tzSuccess = $false
+
+        do {
+            try {
+                Set-MailboxRegionalConfiguration -Identity $($newUserProperties.Email) -TimeZone $userinput.timeZone
+                Set-MailboxCalendarConfiguration -Identity $($newUserProperties.Email) -WorkingHoursTimeZone $userinput.timeZone
+                $tzSuccess = $true
+                Write-StatusMessage -Message "Timezone set successfully" -Type OK
+            } catch {
+                $tzRetryCount++
+                if ($tzRetryCount -ge $tzMaxRetries) {
+                    Write-StatusMessage -Message "Failed to set timezone after $tzMaxRetries attempts: $($_.Exception.Message)" -Type WARN
+                } else {
+                    Write-StatusMessage -Message "Set-MailboxRegionalConfiguration failed (mailbox may still be replicating), attempt $tzRetryCount of $tzMaxRetries. Waiting $tzRetryIntervalSeconds seconds..." -Type INFO
+                    Start-Sleep -Seconds $tzRetryIntervalSeconds
+                }
+            }
+        } while (-not $tzSuccess -and $tzRetryCount -lt $tzMaxRetries)
     } else {
         Write-StatusMessage -Message "Timezone for new user not selected. Skipping" -Type ERROR
     }
