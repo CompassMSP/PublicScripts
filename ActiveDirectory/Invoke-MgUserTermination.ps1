@@ -3012,6 +3012,18 @@ $($userInfo.selectMgUser.DisplayName) - $($userInfo.selectMgUser.Mail)
             Write-StatusMessage -Message "Failed to create 8x8 removal ticket: $($_.Exception.Message)" -Type ERROR
         }
 
+
+        try {
+            $emailSubject = "IT Terminations - $($userInfo.selectMgUser.DisplayName)"
+            $emailContent = @"
+The following user has been terminated. <p> $($userInfo.selectMgUser.DisplayName) <br> $($userInfo.selectMgUser.Mail) <br> $(Get-Date)
+"@
+
+            Send-GraphMailMessage -FromAddress $($config.Email.NotificationFrom) -ToAddress $($config.Email.NotificationForVanta) -Subject $emailSubject -Content $emailContent
+        } catch {
+            Write-StatusMessage -Message "Failed to send Vanta notification email: $($_.Exception.Message)" -Type ERROR
+        }
+
     } else {
         Write-StatusMessage -Message "Test mode is enabled. Skipping Salesforce notification and 8x8 ticket creation." -Type INFO
     }
