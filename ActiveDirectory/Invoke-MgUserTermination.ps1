@@ -2,6 +2,12 @@
 #requires -RunAsAdministrator
 #requires -Modules ExchangeOnlineManagement
 
+[CmdletBinding()]
+param (
+    # For development: opens a prompt when the run fails, so the script's variables can be inspected
+    [switch]$DebugPrompt
+)
+
 $script:GraphHeaders = $null
 
 <#
@@ -29,15 +35,59 @@ $script:GraphHeaders = $null
 
     This will launch the GUI window to collect the required information.
 
+.EXAMPLE
+    .\Invoke-MgUserTermination.ps1 -DebugPrompt
+
+    For development: if the run fails, a prompt opens so variables can be inspected. Type 'exit' to end.
+
 .NOTES
     Author: Chris Williams
     Created: 2021-12-20
-    Last Modified: 2026-05-07
+    Last Modified: 2026-12-30
 
     Version History:
     ------------------------------------------------------------------------------
     Version    Date         Changes
     -------    ----------  -------------------------------------------------------
+    4.5.3      2026-12-30   Feature Updates:
+                               - Rebuilt the form to match the new user form, with rarely used settings in a fold-out
+                               - The person matched is shown under each email field
+                               - Extras have their own section, including Cancel meetings and Skip notifications
+                               - An out of office reply needs a message, and is shown on the review and final summary
+                               - Out of office replies keep their line breaks
+                               - Eligible (PIM) admin roles are listed by name instead of ID
+                               - Live runs show the same details as Preview before asking for confirmation
+                               - Final summary uses the same layout and is always shown, listing every problem from the run
+                               - Renamed Test Mode to Skip notifications, moved it under Extras and removed its debug prompt
+                               - Added the -DebugPrompt switch, which opens that prompt when a run fails
+
+    4.5.2      2026-12-30   Bug Fixes:
+                               - Fixed inbox rule removal failing because Exchange rejected the ResultSize setting
+                               - Removed an obsolete export setting that caused warnings in newer PowerShell versions
+
+    4.5.1      2026-12-30   Feature Updates:
+                               - Preview is laid out in sections, with groups in two columns
+
+    4.5.0      2026-12-30   Feature Updates:
+                               - Added Preview, which lists the planned changes and stops before making any
+                               - Added a start time (up to 24 hours ahead; this window must stay open)
+                               - Added removal of inbox rules, eligible (PIM) roles, app assignments and app consents
+                               - Added optional meeting cancellation and Intune retire/wipe
+                               - Added permission and ConnectWise checks before anything is changed
+                               - Added a run log and an optional ConnectWise ticket note
+                               - Secrets can come from SecretManagement; ConnectWise address and board can be set in config.json
+
+    4.4.3      2026-12-30   Bug Fixes:
+                               - Fixed Test Mode continuing after a cancelled or failed prompt; Exit-Script now always stops
+                               - Licenses are kept if the mailbox is not shared, is over 50 GB, on hold, or has an archive
+                               - Fixed AD account staying enabled when it is not linked to the Entra user
+                               - Synced users are now disabled in Entra directly, get a random AD password, and trigger an AD sync
+                               - Accounts are disabled and sessions revoked before cleanup; later failures no longer stop the run
+                               - Entra attributes are exported before being cleared
+                               - Fixed managedservices mailbox removal and Salesforce notice being skipped for cloud-only users
+                               - Fixed failed PSA lookups being reported as "not in PSA"
+                               - Mail-enabled security groups are now removed through Exchange
+
     4.4.2      2026-05-07   Bug Fixes and Code Quality:
                                - Fixed ConvertTo-Json missing -Depth parameter in config save
                                - Fixed incorrect comment on Remove-UserFromEntraGroups group filter (code was correct, comment was wrong)
@@ -186,6 +236,16 @@ function Set-ConsoleProperties {
 Set-ConsoleProperties -QuickEditMode Disable -InsertMode Disable
 
 $script:TestMode = $false  # Default to false
+$script:PreviewMode = $false
+$script:ChangesStarted = $false
+$script:TicketNumber = $null
+$script:PsaHeaders = $null
+$script:RunSubject = $null
+$script:OneDriveUrl = $null
+$script:OneDriveIsReadOnly = $false
+$script:RunRecordSaved = $false
+$script:RunLog = [System.Collections.Generic.List[string]]::new()
+$script:RunFolder = 'C:\ProgramData\CompassScripts\Logs'
 
 $ErrorActionPreference = 'Stop'
 # Only show verbose output if -Verbose is specified
@@ -224,10 +284,10 @@ function Write-ProgressStep {
     # Guard against division by zero or missing values
     if ($null -eq $stepNumber -or $script:totalSteps -eq 0) {
         Write-StatusMessage -Message "Step $StepName - $status" -Type INFO
-        Write-Progress -Activity "New User Creation" -Status $status
+        Write-Progress -Activity "User Termination" -Status $status
     } else {
         Write-StatusMessage -Message "Step $stepNumber of $script:totalSteps : $StepName - $status" -Type INFO
-        Write-Progress -Activity "New User Creation" -Status $status -PercentComplete (($stepNumber / $script:totalSteps) * 100)
+        Write-Progress -Activity "User Termination" -Status $status -PercentComplete (($stepNumber / $script:totalSteps) * 100)
     }
     $script:currentStep += 1
 }
@@ -261,9 +321,140 @@ function Write-StatusMessage {
             $statusPadded = $config[$Type].Status.PadRight(7)
             Write-Host "[$timestamp] [$statusPadded] $Message" -ForegroundColor $config[$Type].Color
         }
+        $script:RunLog.Add("[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] [$Type] $Message")
     } catch {
         Write-Host "Failed to write status message: $_" -ForegroundColor Red
     }
+}
+
+function Save-RunRecord {
+    <#
+        .SYNOPSIS
+            Saves the run log, and adds a note to the ConnectWise ticket if one was given.
+    #>
+    param ([string]$Outcome)
+
+    if ($script:RunRecordSaved -or -not $script:RunSubject) { return }
+    $script:RunRecordSaved = $true
+
+    try {
+        $runType = if ($script:PreviewMode) { 'Preview' } else { 'Termination' }
+        $header = "$runType | $script:RunSubject | Outcome: $Outcome | Run by: $env:USERDOMAIN\$env:USERNAME on $env:COMPUTERNAME | Script v$script:Version"
+
+        # Logs name staff, so only administrators and SYSTEM can read them
+        if (-not (Test-Path $script:RunFolder)) {
+            $null = New-Item -Path $script:RunFolder -ItemType Directory -Force
+            $null = icacls $script:RunFolder /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F'
+            if ($LASTEXITCODE -ne 0) { Write-Host "  Could not restrict access to $script:RunFolder" -ForegroundColor Yellow }
+        }
+        $safeSubject = $script:RunSubject -replace '[^\w@.\-]', '_'
+        $logPath = Join-Path $script:RunFolder "Termination_${safeSubject}_$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
+        Set-Content -Path $logPath -Value "$header`r`n`r`n$($script:RunLog -join "`r`n")" -Encoding utf8
+        Write-Host "  Run log saved to $logPath" -ForegroundColor Gray
+
+        if ($script:TicketNumber -and $script:PsaHeaders -and $script:ChangesStarted -and -not $script:TestMode) {
+            $problems = @($script:RunLog | Where-Object { $_ -match '^\[[^\]]+\] \[(WARN|ERROR)\]' } | Select-Object -First 40)
+            $noteText = "$header`nLog: $logPath on $env:COMPUTERNAME`n`nWarnings and errors:`n$(if ($problems) { $problems -join "`n" } else { 'None' })"
+            $note = Invoke-ConnectWiseManageAPI -Method 'POST' -Headers $script:PsaHeaders -Endpoint "service/tickets/$script:TicketNumber/notes" -Body @{ text = $noteText; internalAnalysisFlag = $true }
+            if ($note.Success) {
+                Write-Host "  Note added to ConnectWise ticket $script:TicketNumber" -ForegroundColor Gray
+            } else {
+                Write-Host "  Could not add a note to ConnectWise ticket $($script:TicketNumber): $($note.Error.Message)" -ForegroundColor Yellow
+            }
+        }
+    } catch {
+        Write-Host "  Could not save the run record: $_" -ForegroundColor Yellow
+    }
+}
+
+function Get-ConfigValue {
+    # Reads an optional config.json value such as 'ConnectWiseManage.BaseUrl'
+    param ([string]$Path, $Default)
+
+    $value = $script:config
+    foreach ($part in $Path.Split('.')) {
+        if ($null -eq $value) { break }
+        $value = $value.$part
+    }
+    if ($null -eq $value -or "$value" -eq '') { return $Default }
+    return $value
+}
+
+function Get-ConfigSecret {
+    # Uses SecretManagement when the secret exists there, otherwise the config.json value
+    param ([string]$Name, [string]$Fallback)
+
+    if (Get-Command Get-Secret -ErrorAction SilentlyContinue) {
+        try {
+            $secret = Get-Secret -Name $Name -AsPlainText -ErrorAction Stop
+            if ($secret) { return $secret }
+        } catch {
+            Write-Verbose "Secret '$Name' is not in SecretManagement. Using config.json."
+        }
+    }
+    return $Fallback
+}
+
+function Invoke-GraphWithRetry {
+    # Calls Graph, retrying when throttled or temporarily unavailable
+    param (
+        [string]$Method = 'GET',
+        [Parameter(Mandatory)][string]$Uri,
+        [object]$Body,
+        [int]$MaxAttempts = 6
+    )
+
+    for ($attempt = 1; $true; $attempt++) {
+        try {
+            $request = @{ Method = $Method; Uri = $Uri; Headers = $script:GraphHeaders; ErrorAction = 'Stop' }
+            if ($null -ne $Body) {
+                $request.Body = $Body | ConvertTo-Json -Depth 10
+                $request.ContentType = 'application/json; charset=utf-8'
+            }
+            return Invoke-RestMethod @request
+        } catch {
+            $status = [int]$_.Exception.Response.StatusCode
+            if ($status -notin @(429, 502, 503, 504) -or $attempt -ge $MaxAttempts) { throw }
+
+            $delay = [Math]::Min(30, [Math]::Pow(2, $attempt))
+            $retryAfter = $_.Exception.Response.Headers.RetryAfter.Delta.TotalSeconds
+            if ($retryAfter) { $delay = [Math]::Min(120, [Math]::Ceiling($retryAfter)) }
+            Start-Sleep -Seconds $delay
+        }
+    }
+}
+
+function Get-GraphItems {
+    # Returns every item of a Graph list, following all pages
+    param ([Parameter(Mandatory)][string]$Uri)
+
+    while ($Uri) {
+        $page = Invoke-GraphWithRetry -Uri $Uri
+        $page.value
+        $Uri = $page.'@odata.nextLink'
+    }
+}
+
+function Test-RunReadiness {
+    # Checks Graph permissions and ConnectWise access before anything is changed. Returns the problems found.
+    param ([hashtable]$Permissions)
+
+    try {
+        $payload = ("$($script:GraphHeaders.Authorization)" -replace '^Bearer\s+').Split('.')[1].Replace('-', '+').Replace('_', '/')
+        $payload = $payload.PadRight($payload.Length + (4 - $payload.Length % 4) % 4, '=')
+        $granted = @(([System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($payload)) | ConvertFrom-Json).roles)
+
+        foreach ($task in $Permissions.Keys) {
+            if (-not ($Permissions[$task] | Where-Object { $_ -in $granted })) {
+                "Graph app may lack permission to $task (needs one of: $($Permissions[$task] -join ', '))"
+            }
+        }
+    } catch {
+        "Graph permissions could not be read from the token"
+    }
+
+    $psaCheck = Invoke-ConnectWiseManageAPI -Method 'GET' -Headers $script:PsaHeaders -Endpoint 'system/info' -NoPagination
+    if (-not $psaCheck.Success) { "ConnectWise could not be reached: $($psaCheck.Error.Message)" }
 }
 
 function Exit-Script {
@@ -311,39 +502,30 @@ function Exit-Script {
             'GeneralError'    = 'ERROR'
         }
 
-        # Only disconnect if not in test mode
-        if (-not $script:TestMode) {
-            Write-StatusMessage -Message "Disconnecting from services..." -Type INFO
-            try {
-                # Disconnect
-                $script:GraphHeaders = $null
-                Disconnect-ExchangeOnline -Confirm:$false
-            } catch {
-                Write-StatusMessage -Message "Failed to disconnect services during exit" -Type ERROR
-            }
-        }
-
         # Log the exit message
         Write-StatusMessage -Message $Message -Type $messageTypes[$ExitCode]
+        Save-RunRecord -Outcome $ExitCode
 
-        # In test mode, don't actually exit
-        if ($script:TestMode) {
-            Write-StatusMessage -Message "Test Mode: Script would exit here with code $($exitCodes[$ExitCode]) ($ExitCode)" -Type WARN
-            if ($exitCodes[$ExitCode] -ne 0) {
-                Write-StatusMessage -Message "Entering nested prompt — all script variables are accessible. Type 'exit' to resume." -Type WARN
-                $host.EnterNestedPrompt()
-            }
-            return
+        # Started with -DebugPrompt: allow inspection of a failed run while still connected
+        if ($script:DebugPrompt -and $ExitCode -notin @('Success', 'Cancelled')) {
+            Write-Host "`nDebug prompt: the script's variables and connections are available. Type 'exit' to end the script." -ForegroundColor Yellow
+            $host.EnterNestedPrompt()
         }
 
-        # Return the appropriate exit code
+        Write-StatusMessage -Message "Disconnecting from services..." -Type INFO
+        try {
+            $script:GraphHeaders = $null
+            Disconnect-ExchangeOnline -Confirm:$false
+        } catch {
+            Write-StatusMessage -Message "Failed to disconnect services during exit" -Type ERROR
+        }
+
+        # Always stop here: callers rely on Exit-Script never returning
         exit $exitCodes[$ExitCode]
     } catch {
         # Catch-all for any unexpected errors during exit
         Write-StatusMessage -Message "Critical error during script exit" -Type ERROR
-        if (-not $script:TestMode) {
-            exit 99
-        }
+        exit 99
     }
 }
 
@@ -832,7 +1014,7 @@ function Send-GraphMailMessage {
 
         # If in test mode, override the ToAddress
         if ($script:TestMode) {
-            Write-StatusMessage -Message "TEST MODE: Redirecting email to $script:TestEmailAddress" -Type WARN
+            Write-StatusMessage -Message "Notifications are skipped: redirecting email to $script:TestEmailAddress" -Type WARN
             $ToAddress = $script:TestEmailAddress
             $CcAddress = @() # Clear CC in test mode
         }
@@ -1037,12 +1219,25 @@ function Get-UserTermination {
     Add-Type -AssemblyName WindowsBase
     Add-Type -AssemblyName System.Windows.Forms
 
+    # Build one labelled field, and a row of two fields, so the page layout below stays readable
+    function New-FormField {
+        param ([string]$Label, [string]$Control, [switch]$Required)
+        $mark = if ($Required) { '<Run Text=" *" Foreground="#E5484D"/>' }
+        return "<StackPanel><TextBlock Margin=`"0,0,0,4`"><Run Text=`"$Label`"/>$mark</TextBlock>$Control</StackPanel>"
+    }
+
+    function New-FormRow {
+        param ([string]$Left, [string]$Right)
+        $columns = '<Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="20"/><ColumnDefinition/></Grid.ColumnDefinitions>'
+        return "<Grid Margin=`"0,0,0,14`">$columns$Left$($Right -replace '^<StackPanel>', '<StackPanel Grid.Column="2">')</Grid>"
+    }
+
     # XAML Design
     [xml]$XAML = @"
 <Window
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    Title="User Termination Request" Height="930" Width="650"
+    Title="Terminate User" Height="690" Width="880" MinWidth="760" MinHeight="500"
     WindowStartupLocation="CenterScreen">
 
     <Window.Resources>
@@ -1050,209 +1245,73 @@ function Get-UserTermination {
             <ResourceDictionary.MergedDictionaries>
                 <ResourceDictionary Source="pack://application:,,,/PresentationFramework.Fluent;component/Themes/Fluent.xaml" />
             </ResourceDictionary.MergedDictionaries>
+            <BooleanToVisibilityConverter x:Key="ShowWhenTicked"/>
+            <Style x:Key="SectionTitle" TargetType="TextBlock">
+                <Setter Property="FontSize" Value="16"/>
+                <Setter Property="FontWeight" Value="SemiBold"/>
+                <Setter Property="Margin" Value="0,0,0,12"/>
+            </Style>
+            <Style x:Key="Match" TargetType="TextBlock">
+                <Setter Property="FontSize" Value="12"/>
+                <Setter Property="TextWrapping" Value="Wrap"/>
+                <Setter Property="Margin" Value="0,4,0,0"/>
+            </Style>
         </ResourceDictionary>
     </Window.Resources>
 
-    <Grid Margin="20">
+    <Grid Margin="20,16,20,16">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <!-- Header -->
-        <StackPanel Grid.Row="0">
-            <TextBlock Text="User Termination Request" FontSize="24" FontWeight="SemiBold" Margin="0,0,0,20"/>
-            <Border Background="{DynamicResource TextControlBackgroundPointerOver}"
-                    BorderBrush="{DynamicResource TextControlBorderBrush}"
-                    BorderThickness="1"
-                    Padding="10"
-                    Margin="0,0,0,20">
-                <TextBlock TextWrapping="Wrap">
-                    Please fill in the required information for user termination. Fields marked with * are required.
-                </TextBlock>
-            </Border>
-        </StackPanel>
+        <TextBlock Text="Terminate User" FontSize="24" FontWeight="SemiBold" Margin="0,0,0,14"/>
 
-        <!-- Main Content -->
-        <ScrollViewer Grid.Row="1" Margin="0,10,0,0" VerticalScrollBarVisibility="Auto">
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,0,16,0">
             <StackPanel>
-                <!-- User Information Section -->
-                <GroupBox Header="User Information"
-                         Margin="0,0,0,15"
-                         BorderBrush="{DynamicResource TextControlBorderBrush}"
-                         Background="{DynamicResource TextControlBackgroundPointerOver}">
-                    <StackPanel Margin="15">
-                        <Label>
-                            <TextBlock>
-                                <Run Text="User to Terminate (Email)"/>
-                                <Run Text=" *" Foreground="Red"/>
-                            </TextBlock>
-                        </Label>
-                        <Grid Margin="0,0,0,15">
-                            <TextBox x:Name="txtUserToTerminate"
-                                   Height="32"
-                                   Padding="8,5,8,5"
-                                   VerticalContentAlignment="Center"/>
-                            <TextBlock IsHitTestVisible="False"
-                                     Text="Enter user's email address"
-                                     VerticalAlignment="Center"
-                                     Margin="8,0,0,0"
-                                     Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                <TextBlock.Style>
-                                    <Style TargetType="{x:Type TextBlock}">
-                                        <Setter Property="Visibility" Value="Collapsed"/>
-                                        <Style.Triggers>
-                                            <DataTrigger Binding="{Binding Text, ElementName=txtUserToTerminate}" Value="">
-                                                <Setter Property="Visibility" Value="Visible"/>
-                                            </DataTrigger>
-                                        </Style.Triggers>
-                                    </Style>
-                                </TextBlock.Style>
-                            </TextBlock>
-                        </Grid>
+                <!-- Person -->
+                <TextBlock Style="{StaticResource SectionTitle}" Text="Person"/>
+                <StackPanel Margin="0,0,0,26">
+                    $(New-FormField 'User to terminate (email)' '<TextBox x:Name="txtUserToTerminate"/><TextBlock x:Name="tbUserMatch" Style="{StaticResource Match}"/>' -Required)
+                </StackPanel>
+
+                <!-- Mailbox and OneDrive -->
+                <TextBlock Style="{StaticResource SectionTitle}" Text="Mailbox and OneDrive"/>
+                $(New-FormRow (New-FormField 'Give full mailbox access to (email)' '<TextBox x:Name="txtMailboxControl"/><TextBlock x:Name="tbMailboxMatch" Style="{StaticResource Match}"/>') (New-FormField 'Forward email to (email)' '<TextBox x:Name="txtForwardMailbox"/><TextBlock x:Name="tbForwardMatch" Style="{StaticResource Match}"/>'))
+                <StackPanel Margin="0,0,0,26">
+                    $(New-FormField 'Give OneDrive access to (email)' '<TextBox x:Name="txtOneDriveAccess"/><TextBlock x:Name="tbOneDriveMatch" Style="{StaticResource Match}"/>')
+                </StackPanel>
+
+                <!-- Extras -->
+                <TextBlock Style="{StaticResource SectionTitle}" Text="Extras"/>
+                $(New-FormRow '<StackPanel><CheckBox x:Name="chkOneDriveReadOnly" Content="Make OneDrive read-only"/><CheckBox x:Name="chkCancelMeetings" Content="Cancel meetings they organized" ToolTip="Sends a cancellation to everyone invited. This cannot be undone."/></StackPanel>' '<StackPanel><CheckBox x:Name="chkTestMode" Content="Skip notifications" ToolTip="Sends no Salesforce or Vanta email, and creates no 8x8 ticket or ticket note. The user is still terminated for real."/><CheckBox x:Name="chkSetOOO" Content="Set an out of office reply"/></StackPanel>')
+                <StackPanel Margin="0,0,0,14" Visibility="{Binding IsChecked, ElementName=chkSetOOO, Converter={StaticResource ShowWhenTicked}}">
+                    $(New-FormField 'Out of office message (sent to people outside the company)' '<TextBox x:Name="txtOutOfOffice" Height="80" IsEnabled="False" TextWrapping="Wrap" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"/>')
+                </StackPanel>
+
+                <Expander x:Name="expOptions" Header="More options" Margin="0,0,0,8">
+                    <StackPanel Margin="0,12,0,0">
+                        $(New-FormRow (New-FormField 'Intune devices' '<ComboBox x:Name="cboDevices" SelectedIndex="0" ToolTip="Retire removes company data only. Wipe erases company-owned devices."><ComboBoxItem Content="Leave as they are"/><ComboBoxItem Content="Retire all"/><ComboBoxItem Content="Wipe company-owned, retire others"/></ComboBox>') (New-FormField 'Start at (yyyy-MM-dd HH:mm, blank = now)' '<TextBox x:Name="txtStartAt" ToolTip="This computer&apos;s time, up to 24 hours ahead. Keep the window open and the computer awake."/>'))
+                        $(New-FormRow (New-FormField 'Post result to ConnectWise ticket # (optional)' '<TextBox x:Name="txtTicketNumber" ToolTip="Adds an internal note with the result to this existing ticket. Nothing else on the ticket changes."/>') '')
                     </StackPanel>
-                </GroupBox>
-
-                <!-- Access Delegation Section -->
-                <GroupBox Header="Access Delegation"
-                         Margin="0,0,0,15"
-                         BorderBrush="{DynamicResource TextControlBorderBrush}"
-                         Background="{DynamicResource TextControlBackgroundPointerOver}">
-                    <Grid Margin="15">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-
-                        <!-- Left Column -->
-                        <StackPanel Grid.Column="0" Margin="0,0,10,0">
-                            <Label Content="Grant Full Mailbox Control To (Email)"/>
-                            <Grid Margin="0,0,0,15">
-                                <TextBox x:Name="txtMailboxControl"
-                                       Height="32"
-                                       Padding="8,5,8,5"
-                                       VerticalContentAlignment="Center"/>
-                                <TextBlock IsHitTestVisible="False"
-                                         Text="Enter delegate's email address"
-                                         VerticalAlignment="Center"
-                                         Margin="8,0,0,0"
-                                         Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                    <TextBlock.Style>
-                                        <Style TargetType="{x:Type TextBlock}">
-                                            <Setter Property="Visibility" Value="Collapsed"/>
-                                            <Style.Triggers>
-                                                <DataTrigger Binding="{Binding Text, ElementName=txtMailboxControl}" Value="">
-                                                    <Setter Property="Visibility" Value="Visible"/>
-                                                </DataTrigger>
-                                            </Style.Triggers>
-                                        </Style>
-                                    </TextBlock.Style>
-                                </TextBlock>
-                            </Grid>
-
-                            <Label Content="Forward Mailbox To (Email)"/>
-                            <Grid Margin="0,0,0,15">
-                                <TextBox x:Name="txtForwardMailbox"
-                                       Height="32"
-                                       Padding="8,5,8,5"
-                                       VerticalContentAlignment="Center"/>
-                                <TextBlock IsHitTestVisible="False"
-                                         Text="Enter forward-to email address"
-                                         VerticalAlignment="Center"
-                                         Margin="8,0,0,0"
-                                         Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                    <TextBlock.Style>
-                                        <Style TargetType="{x:Type TextBlock}">
-                                            <Setter Property="Visibility" Value="Collapsed"/>
-                                            <Style.Triggers>
-                                                <DataTrigger Binding="{Binding Text, ElementName=txtForwardMailbox}" Value="">
-                                                    <Setter Property="Visibility" Value="Visible"/>
-                                                </DataTrigger>
-                                            </Style.Triggers>
-                                        </Style>
-                                    </TextBlock.Style>
-                                </TextBlock>
-                            </Grid>
-                        </StackPanel>
-
-                        <!-- Right Column -->
-                        <StackPanel Grid.Column="1" Margin="10,0,0,0">
-                            <Label Content="Grant OneDrive Access To (Email)"/>
-                            <Grid Margin="0,0,0,15">
-                                <TextBox x:Name="txtOneDriveAccess"
-                                       Height="32"
-                                       Padding="8,5,8,5"
-                                       VerticalContentAlignment="Center"/>
-                                <TextBlock IsHitTestVisible="False"
-                                         Text="Enter delegate's email address"
-                                         VerticalAlignment="Center"
-                                         Margin="8,0,0,0"
-                                         Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                    <TextBlock.Style>
-                                        <Style TargetType="{x:Type TextBlock}">
-                                            <Setter Property="Visibility" Value="Collapsed"/>
-                                            <Style.Triggers>
-                                                <DataTrigger Binding="{Binding Text, ElementName=txtOneDriveAccess}" Value="">
-                                                    <Setter Property="Visibility" Value="Visible"/>
-                                                </DataTrigger>
-                                            </Style.Triggers>
-                                        </Style>
-                                    </TextBlock.Style>
-                                </TextBlock>
-                            </Grid>
-
-                            <CheckBox x:Name="chkOneDriveReadOnly"
-                                    Content="Set OneDrive as Read-Only"
-                                    Margin="0,0,0,5"/>
-                        </StackPanel>
-                    </Grid>
-                </GroupBox>
-
-                <!-- Out of Office Section -->
-                <GroupBox Header="Out of Office Settings"
-                         Margin="0,0,0,15"
-                         BorderBrush="{DynamicResource TextControlBorderBrush}"
-                         Background="{DynamicResource TextControlBackgroundPointerOver}">
-                    <StackPanel Margin="15">
-                        <CheckBox x:Name="chkSetOOO"
-                                  Content="Set Out of Office Auto-Reply"
-                                  Margin="0,0,0,8"/>
-                        <Label Content="Out of Office Message"/>
-                        <TextBox x:Name="txtOutOfOffice"
-                               Height="80"
-                               TextWrapping="Wrap"
-                               AcceptsReturn="True"
-                               VerticalScrollBarVisibility="Auto"
-                               Padding="8,5,8,5"
-                               IsEnabled="False"/>
-                    </StackPanel>
-                </GroupBox>
+                </Expander>
             </StackPanel>
         </ScrollViewer>
 
-        <!-- Footer -->
-        <Border Grid.Row="2"
-                BorderBrush="{DynamicResource TextControlBorderBrush}"
-                BorderThickness="0,1,0,0"
-                Background="{DynamicResource TextControlBackgroundPointerOver}"
-                Padding="20">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
-
-                <CheckBox x:Name="chkTestMode" Content="Test Mode" Grid.Column="0"/>
-                <TextBlock x:Name="tbStatus" Grid.Column="1" VerticalAlignment="Center" Margin="20,0"/>
-                <StackPanel Grid.Column="2" Orientation="Horizontal">
-                    <Button x:Name="btnSubmit" Content="Submit" Style="{DynamicResource AccentButtonStyle}" Padding="20,5" Height="32" Margin="0,0,10,0"/>
-                    <Button x:Name="btnReset" Content="Reset" Padding="20,5" Height="32" Margin="0,0,10,0"/>
-                    <Button x:Name="btnCancel" Content="Cancel" Padding="20,5" Height="32"/>
-                </StackPanel>
-            </Grid>
-        </Border>
+        <!-- What is missing, and the buttons -->
+        <DockPanel Grid.Row="2" Margin="0,12,0,0">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                <Button x:Name="btnReset" Content="Reset" Margin="0,0,8,0"/>
+                <Button x:Name="btnCancel" Content="Cancel" Margin="0,0,8,0"/>
+                <Button x:Name="btnPreview" Content="Preview only" ToolTip="Lists what would be done, without changing anything." Margin="0,0,8,0"/>
+                <Button x:Name="btnSubmit" Content="Terminate user" Style="{DynamicResource AccentButtonStyle}"/>
+            </StackPanel>
+            <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
+                <TextBlock x:Name="tbMissing" TextWrapping="Wrap" Opacity="0.75"/>
+                <TextBlock x:Name="tbStatus" TextWrapping="Wrap"/>
+            </StackPanel>
+        </DockPanel>
     </Grid>
 </Window>
 "@
@@ -1311,6 +1370,10 @@ function Get-UserTermination {
         $chkSetOOO.IsChecked = $false
         $txtOutOfOffice.Text = ""
         $txtOutOfOffice.IsEnabled = $false
+        $cboDevices.SelectedIndex = 0
+        $chkCancelMeetings.IsChecked = $false
+        $txtStartAt.Text = ""
+        $txtTicketNumber.Text = ""
         Show-StatusMessage -Message "Form has been reset" -Type "Info"
     }
 
@@ -1325,6 +1388,10 @@ function Get-UserTermination {
             TestModeEnabled         = $chkTestMode.IsChecked
             OutOfOfficeMessage      = $txtOutOfOffice.Text.Trim()
             SetOOO                  = [bool]$chkSetOOO.IsChecked
+            DeviceAction            = @('None', 'Retire', 'Wipe')[[Math]::Max(0, $cboDevices.SelectedIndex)]
+            CancelMeetings          = [bool]$chkCancelMeetings.IsChecked
+            StartAt                 = if ($txtStartAt.Text.Trim()) { [datetime]::ParseExact($txtStartAt.Text.Trim(), 'yyyy-MM-dd HH:mm', [cultureinfo]::InvariantCulture) } else { $null }
+            TicketNumber            = $txtTicketNumber.Text.Trim()
         }
     }
 
@@ -1332,33 +1399,86 @@ function Get-UserTermination {
     $chkSetOOO.Add_Checked({ $txtOutOfOffice.IsEnabled = $true })
     $chkSetOOO.Add_Unchecked({ $txtOutOfOffice.IsEnabled = $false; $txtOutOfOffice.Text = "" })
 
-    # Add email validation to text boxes
-    $emailTextBoxes = @($txtUserToTerminate, $txtMailboxControl, $txtForwardMailbox, $txtOneDriveAccess)
-    foreach ($textBox in $emailTextBoxes) {
-        $textBox.Add_TextChanged({
-                if ($this.Text -and -not (Test-EmailAddress -Email $this.Text)) {
-                    $this.BorderBrush = 'Red'
-                    $this.BorderThickness = 2
-                } else {
-                    $this.BorderBrush = $null
-                    $this.BorderThickness = 1
+    function Update-FormHints {
+        # Shows what is still missing, and what is switched on inside the closed fold-out
+        $missing = @(
+            if (-not (Test-EmailAddress -Email $txtUserToTerminate.Text)) { 'user to terminate' }
+            if ($chkSetOOO.IsChecked -and -not $txtOutOfOffice.Text.Trim()) { 'out of office message' }
+        )
+        $tbMissing.Text = if ($missing) { "Still needed: $($missing -join ', ')" } else { '' }
+        $options = @(
+            if ($cboDevices.SelectedIndex -eq 1) { 'retire devices' } elseif ($cboDevices.SelectedIndex -eq 2) { 'WIPE DEVICES' }
+            if ($txtStartAt.Text.Trim()) { "start $($txtStartAt.Text.Trim())" }
+            if ($txtTicketNumber.Text.Trim()) { "ticket $($txtTicketNumber.Text.Trim())" }
+        )
+        $expOptions.Header = if ($options) { "More options: $($options -join ', ')" } else { 'More options' }
+    }
+
+    # Show who was matched under each email field when leaving it
+    $txtUserToTerminate.Tag = $tbUserMatch
+    $txtMailboxControl.Tag = $tbMailboxMatch
+    $txtForwardMailbox.Tag = $tbForwardMatch
+    $txtOneDriveAccess.Tag = $tbOneDriveMatch
+    foreach ($textBox in @($txtUserToTerminate, $txtMailboxControl, $txtForwardMailbox, $txtOneDriveAccess)) {
+        $textBox.Add_TextChanged({ $this.Tag.Text = ''; Update-FormHints })
+        $textBox.Add_LostFocus({
+                $label = $this.Tag
+                $label.Foreground = '#E5484D'
+                if (-not $this.Text) { return }
+                if (-not (Test-EmailAddress -Email $this.Text)) { $label.Text = 'Not a valid email address'; return }
+                try {
+                    $person = Invoke-RestMethod -Method GET -Uri "https://graph.microsoft.com/v1.0/users/$([uri]::EscapeDataString($this.Text))?`$select=displayName,jobTitle,accountEnabled" -Headers $script:GraphHeaders -ErrorAction Stop
+                    $title = if ($person.jobTitle) { $person.jobTitle } else { 'no job title' }
+                    $label.Text = "$($person.displayName), $title$(if (-not $person.accountEnabled) { ' - ACCOUNT DISABLED' })"
+                    if ($person.accountEnabled) { $label.Foreground = '#2EA043' }
+                } catch {
+                    $label.Text = if ([int]$_.Exception.Response.StatusCode -eq 404) { "No user found for $($this.Text)" } else { "Could not look up $($this.Text)" }
                 }
             })
     }
 
-    # Add button click handlers
-    $btnSubmit.Add_Click({
+    # Keep the hints current
+    $updateHints = { Update-FormHints }
+    $txtStartAt.Add_TextChanged($updateHints)
+    $txtTicketNumber.Add_TextChanged($updateHints)
+    $cboDevices.Add_SelectionChanged($updateHints)
+    $chkSetOOO.Add_Checked($updateHints)
+    $chkSetOOO.Add_Unchecked($updateHints)
+    $txtOutOfOffice.Add_TextChanged($updateHints)
+    Update-FormHints
+
+    # Add button click handlers. Preview and Submit share the same validation.
+    $submitForm = {
+            if ($txtTicketNumber.Text.Trim() -and $txtTicketNumber.Text.Trim() -notmatch '^\d{1,10}$') {
+                Show-ValidationError -Message "The ConnectWise ticket number can only contain digits."
+                return
+            }
+
+            if ($txtStartAt.Text.Trim()) {
+                $startAt = [datetime]::MinValue
+                $isDate = [datetime]::TryParseExact($txtStartAt.Text.Trim(), 'yyyy-MM-dd HH:mm', [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$startAt)
+                if (-not $isDate -or $startAt -le (Get-Date) -or $startAt -gt (Get-Date).AddHours(24)) {
+                    Show-ValidationError -Message "Enter a start time in the next 24 hours as yyyy-MM-dd HH:mm, or leave it blank to start now."
+                    return
+                }
+            }
+
             # Validate required user email
             if (-not $txtUserToTerminate.Text -or -not (Test-EmailAddress -Email $txtUserToTerminate.Text)) {
                 Show-ValidationError -Message "Please enter a valid email address for the user to terminate."
                 return
             }
 
+            if ($chkSetOOO.IsChecked -and -not $txtOutOfOffice.Text.Trim()) {
+                Show-ValidationError -Message "Enter the out of office message, or untick 'Set an out of office reply'."
+                return
+            }
+
             # Validate optional email fields if they're not empty
             $optionalEmails = @{
-                'Mailbox Control' = $txtMailboxControl
-                'Forward Mailbox' = $txtForwardMailbox
-                'OneDrive Access' = $txtOneDriveAccess
+                'full mailbox access' = $txtMailboxControl
+                'email forwarding'    = $txtForwardMailbox
+                'OneDrive access'     = $txtOneDriveAccess
             }
 
             foreach ($field in $optionalEmails.GetEnumerator()) {
@@ -1370,7 +1490,9 @@ function Get-UserTermination {
 
             $Window.DialogResult = $true
             $Window.Close()
-        })
+        }
+    $btnSubmit.Add_Click({ $script:PreviewMode = $false; & $submitForm })
+    $btnPreview.Add_Click({ $script:PreviewMode = $true; & $submitForm })
 
     $btnCancel.Add_Click({
             $Window.DialogResult = $false
@@ -1412,6 +1534,7 @@ function Get-TerminationPrerequisites {
                 'UserPrincipalName',
                 'DisplayName',
                 'Department',
+                'OfficeLocation',
                 'OnPremisesSyncEnabled'
             )
 
@@ -1514,26 +1637,36 @@ function Get-TerminationPrerequisites {
             Exit-Script -Message "Could not find user in Exchange: $_" -ExitCode UserNotFound
         }
 
-        # Get user confirmation
-        $confirmMessage = @"
-The user below will be disabled:
-Display Name = $($mgUser.DisplayName)
-UserPrincipalName = $($mgUser.UserPrincipalName)
-Mailbox name =  $($365Mailbox.DisplayName)
-Azure name = $($mgUser.DisplayName)
-Destination OU = $($DestinationOU)
-OnPremisesSyncEnabled = $($mgUser.OnPremisesSyncEnabled)
-
-Continue? (Y/N)
-"@
-        $Confirmation = Read-Host -Prompt $confirmMessage
-
-        if ($Confirmation -ne 'y') {
-            Exit-Script -Message "User termination cancelled by user. Did not enter 'Y'" -ExitCode Cancelled
+        # Return all the collected information
+        return @{
+            EntraAttributesBackedUp = $false  # Set after Export-TerminationBackup has run
+            selectUserFromAD        = $UserFromAD
+            selectDestinationOU     = $DestinationOU
+            selectMailbox           = $365Mailbox
+            selectMgUser            = $mgUser
+            UserPropertiesPath      = $UserPropertiesPath
+            ADGroupsPath            = $ADGroupsPath
+            OnPremisesSyncEnabled   = $($mgUser.OnPremisesSyncEnabled)
+            AccountNotLinked        = $AccountNotLinked
         }
 
-        # After confirmation, export properties and groups if paths provided and not skipping AD
-        if ((-not $SkipADTasks) -and ($UserPropertiesPath -or $ADGroupsPath)) {
+    } catch {
+        Exit-Script -Message "Failed to validate termination prerequisites: $_" -ExitCode UserNotFound
+    }
+}
+
+function Export-TerminationBackup {
+    # Saves the user's details before they are cleared. Returns $true if the Entra details were saved.
+    param ([Parameter(Mandatory)][hashtable]$UserInfo)
+
+    $UserFromAD = $UserInfo.selectUserFromAD
+    $mgUser = $UserInfo.selectMgUser
+    $UserPropertiesPath = $UserInfo.UserPropertiesPath
+    $ADGroupsPath = $UserInfo.ADGroupsPath
+
+    try {
+        # Export AD properties and groups
+        if ($UserFromAD -and ($UserPropertiesPath -or $ADGroupsPath)) {
             try {
                 # Export user properties
                 if ($UserPropertiesPath) {
@@ -1572,7 +1705,7 @@ Continue? (Y/N)
                         'extensionAttribute15'
                     )
                     $userProperties = Get-ADUser -Identity $UserFromAD.SamAccountName -Properties $propertyList
-                    $userProperties | Select-Object $propertyList | Export-Csv -Path $UserPropertiesPath -NoTypeInformation
+                    $userProperties | Select-Object $propertyList | Export-Csv -Path $UserPropertiesPath
                     Write-StatusMessage -Message "Exported user properties to: $UserPropertiesPath" -Type OK
                 }
 
@@ -1583,7 +1716,7 @@ Continue? (Y/N)
                         Get-ADGroup -Identity $_ -Properties Name, Description, GroupCategory, GroupScope |
                         Select-Object Name, Description, GroupCategory, GroupScope, DistinguishedName
                     }
-                    $groups | Export-Csv -Path $ADGroupsPath -NoTypeInformation
+                    $groups | Export-Csv -Path $ADGroupsPath
                     Write-StatusMessage -Message "Exported group memberships to: $ADGroupsPath" -Type OK
                 }
             } catch {
@@ -1591,20 +1724,39 @@ Continue? (Y/N)
             }
         }
 
-        # Return all the collected information
-        return @{
-            selectUserFromAD      = $UserFromAD
-            selectDestinationOU   = $DestinationOU
-            selectMailbox         = $365Mailbox
-            selectMgUser          = $mgUser
-            UserPropertiesPath    = $UserPropertiesPath
-            ADGroupsPath          = $ADGroupsPath
-            OnPremisesSyncEnabled = $($mgUser.OnPremisesSyncEnabled)
-            AccountNotLinked      = $AccountNotLinked
+        # Back up Entra attributes for users that Disable-GraphUser will clear
+        $EntraAttributesBackedUp = $false
+        if ($mgUser.OnPremisesSyncEnabled -ne $true -and $UserPropertiesPath) {
+            try {
+                Write-StatusMessage -Message "Exporting Entra user properties" -Type INFO
+                $entraProperties = @(
+                    'id', 'displayName', 'userPrincipalName', 'mail', 'proxyAddresses',
+                    'businessPhones', 'mobilePhone', 'faxNumber', 'officeLocation', 'department',
+                    'jobTitle', 'companyName', 'streetAddress', 'city', 'state', 'postalCode',
+                    'country', 'employeeId', 'employeeType'
+                )
+                $entraUri = "https://graph.microsoft.com/v1.0/users/$($mgUser.Id)?`$select=$($entraProperties -join ',')"
+                $entraUser = Invoke-RestMethod -Method GET -Uri $entraUri -Headers $script:GraphHeaders -ErrorAction Stop
+
+                $entraExport = [ordered]@{}
+                foreach ($entraProperty in $entraProperties) {
+                    $entraExport[$entraProperty] = @($entraUser.$entraProperty) -join ';'
+                }
+
+                # Timestamped so that a re-run cannot overwrite the backup with cleared values
+                $entraExportPath = $UserPropertiesPath -replace '\.csv$', "_Entra_$(Get-Date -Format 'yyyyMMdd-HHmmss').csv"
+                [PSCustomObject]$entraExport | Export-Csv -Path $entraExportPath -ErrorAction Stop
+                $EntraAttributesBackedUp = $true
+                Write-StatusMessage -Message "Exported Entra user properties to: $entraExportPath" -Type OK
+            } catch {
+                Write-StatusMessage -Message "Failed to export Entra user properties: $_" -Type ERROR
+            }
         }
 
+        return $EntraAttributesBackedUp
+
     } catch {
-        Exit-Script -Message "Failed to validate termination prerequisites: $_" -ExitCode UserNotFound
+        Exit-Script -Message "Failed to back up the user's details. Nothing was changed: $_" -ExitCode GeneralError
     }
 }
 
@@ -1622,12 +1774,32 @@ function Disable-ADUser {
     try {
         Write-StatusMessage -Message "Performing Active Directory Steps" -Type INFO
 
-        # Modify the AD user account
+        # Disable first and on its own, so a cleanup problem can never leave the account enabled
+        try {
+            Set-ADUser -Identity $UserFromAD.SamAccountName -Enabled $false -ErrorAction Stop
+            Write-StatusMessage -Message "AD account disabled" -Type OK
+        } catch {
+            Write-StatusMessage -Message "Failed to disable AD account: $_" -Type ERROR
+            throw
+        }
+
+        # Reset the password to a random value. Done twice so the old password is no longer the cached previous one.
+        try {
+            foreach ($pass in 1..2) {
+                $randomPassword = [Convert]::ToBase64String([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32)) + 'aA1!'
+                Set-ADAccountPassword -Identity $UserFromAD.SamAccountName -Reset -NewPassword (ConvertTo-SecureString $randomPassword -AsPlainText -Force) -ErrorAction Stop
+            }
+            Write-StatusMessage -Message "AD password reset to a random value" -Type OK
+        } catch {
+            Write-StatusMessage -Message "Failed to reset AD password: $_" -Type ERROR
+            $script:failedSteps.Add('AD password reset')
+        }
+
+        # Clear attributes and hide from address lists
         try {
             $SetADUserParams = @{
                 Identity    = $UserFromAD.SamAccountName
                 Description = "Disabled on $(Get-Date -Format 'FileDate')"
-                Enabled     = $False
                 Replace     = @{msExchHideFromAddressLists = $true }
                 Clear       = @(
                     'company',
@@ -1660,10 +1832,10 @@ function Disable-ADUser {
             }
 
             Set-ADUser @SetADUserParams -ErrorAction Stop
-            Write-StatusMessage -Message "User account disabled and attributes cleared" -Type OK
+            Write-StatusMessage -Message "AD attributes cleared" -Type OK
         } catch {
-            Write-StatusMessage -Message "Failed to disable user account" -Type ERROR
-            throw
+            Write-StatusMessage -Message "Failed to clear AD attributes: $_" -Type ERROR
+            $script:failedSteps.Add('AD attribute cleanup')
         }
 
         # Move user to disabled OU
@@ -1672,8 +1844,8 @@ function Disable-ADUser {
             $UserFromAD | Move-ADObject -TargetPath $DestinationOU -ErrorAction Stop
             Write-StatusMessage -Message "Successfully moved user to disabled OU" -Type OK
         } catch {
-            Write-StatusMessage -Message "Failed to move user to disabled OU" -Type ERROR
-            throw
+            Write-StatusMessage -Message "Failed to move user to disabled OU: $_" -Type ERROR
+            $script:failedSteps.Add('Move to disabled OU')
         }
     } catch {
         Write-StatusMessage -Message "Critical error in Disable-ADUser" -Type ERROR
@@ -1702,7 +1874,7 @@ function Remove-ADUserGroups {
 
         if ($ExportPath) {
             try {
-                $groupDetails | Export-Csv -Path $ExportPath -NoTypeInformation -ErrorAction Stop
+                $groupDetails | Export-Csv -Path $ExportPath -ErrorAction Stop
                 Write-StatusMessage -Message "Exported user groups to: $ExportPath" -Type OK
             } catch {
                 Write-StatusMessage -Message "Failed to export user groups" -Type ERROR
@@ -1715,7 +1887,8 @@ function Remove-ADUserGroups {
                 Remove-ADGroupMember -Identity $group.DistinguishedName -Members $ADUser.SamAccountName -Confirm:$false -ErrorAction Stop
                 Write-StatusMessage -Message "Removed from group: $($group.Name)" -Type OK
             } catch {
-                Write-StatusMessage -Message "Failed to remove from group $($group.Name)" -Type ERROR
+                Write-StatusMessage -Message "Failed to remove from group $($group.Name): $_" -Type ERROR
+                $script:failedSteps.Add("AD group '$($group.Name)'")
             }
         }
 
@@ -1731,17 +1904,37 @@ function Disable-GraphUser {
         [Parameter(Mandatory)]
         [ValidateNotNullOrEmpty()]
         [hashtable]
-        $User
+        $User,
+
+        # Only disable sign-in. Used for synced users, whose attributes are mastered in AD.
+        [Parameter()]
+        [switch]$AccountOnly,
+
+        # Leave attributes in place, e.g. when they could not be backed up first.
+        [Parameter()]
+        [switch]$KeepAttributes
     )
 
     try {
         Write-StatusMessage -Message "Performing Microsoft Graph Steps" -Type INFO
 
-        # Disable the user account
+        # Disable first and on its own, so a cleanup problem can never leave the account enabled
         try {
+            $null = Invoke-RestMethod -Method PATCH -Uri "https://graph.microsoft.com/v1.0/users/$($User.Id)" -Headers $script:GraphHeaders -Body (@{ accountEnabled = $false } | ConvertTo-Json) -ContentType "application/json" -ErrorAction Stop
+            Write-StatusMessage -Message "Entra account disabled" -Type OK
+        } catch {
+            Write-StatusMessage -Message "Failed to disable Entra account: $_" -Type ERROR
+            throw
+        }
+
+        if ($AccountOnly) { return }
+
+        # Clear attributes
+        try {
+            if ($KeepAttributes) { throw "Attributes were not backed up, so they have been left in place" }
+
             # Build the update payload
             $updateUserParams = @{
-                accountEnabled = $false
                 businessPhones = @()
                 mobilePhone    = $null
                 officeLocation = $null
@@ -1763,19 +1956,19 @@ function Disable-GraphUser {
             # Send the PATCH request
             $null = Invoke-RestMethod -Method PATCH -Uri "https://graph.microsoft.com/v1.0/users/$($User.Id)" -Headers $script:GraphHeaders -Body $bodyJson -ContentType "application/json" -ErrorAction Stop
 
-            Write-StatusMessage -Message "User account disabled and attributes cleared" -Type OK
+            Write-StatusMessage -Message "Entra attributes cleared" -Type OK
         } catch {
-            Write-StatusMessage -Message "Failed to disable user account: $_" -Type ERROR
-            throw
+            Write-StatusMessage -Message "Failed to clear Entra attributes: $_" -Type ERROR
+            $script:failedSteps.Add('Entra attribute cleanup')
         }
 
         # Hide user from address lists using Exchange PowerShell
         try {
-            Set-Mailbox -Identity $User.Mail -HiddenFromAddressListsEnabled $true -ErrorAction Stop
+            Set-Mailbox -Identity $User.Id -HiddenFromAddressListsEnabled $true -ErrorAction Stop
             Write-StatusMessage -Message "User hidden from address lists" -Type OK
         } catch {
             Write-StatusMessage -Message "Failed to hide user from address lists: $_" -Type ERROR
-            throw
+            $script:failedSteps.Add('Hide from address lists')
         }
 
     } catch {
@@ -1800,7 +1993,8 @@ function Remove-UserSessions {
             $null = Invoke-RestMethod -Method POST -Uri "https://graph.microsoft.com/v1.0/users/$($User.Id)/revokeSignInSessions" -Headers $script:GraphHeaders -ErrorAction Stop
             Write-StatusMessage -Message "Successfully revoked all user sessions" -Type OK
         } catch {
-            Write-StatusMessage -Message "Failed to revoke user sessions" -Type ERROR
+            Write-StatusMessage -Message "Failed to revoke user sessions: $_" -Type ERROR
+            $script:failedSteps.Add('Session revocation')
         }
 
         # Remove authentication methods
@@ -1921,7 +2115,8 @@ function Set-TerminatedMailbox {
             Set-Mailbox -Identity $Mailbox.Identity -ForwardingAddress $null -ForwardingSmtpAddress $null -ErrorAction Stop
             Write-StatusMessage -Message "Successfully disabled existing forwarding" -Type OK
         } catch {
-            Write-StatusMessage -Message "Failed to disable existing mailbox forwarding" -Type ERROR
+            Write-StatusMessage -Message "Failed to disable existing mailbox forwarding: $_" -Type ERROR
+            $script:failedSteps.Add('Clearing old mail forwarding')
         }
 
         # Change mailbox to shared
@@ -1930,7 +2125,8 @@ function Set-TerminatedMailbox {
             Set-Mailbox -Identity $Mailbox.Identity -Type Shared -ErrorAction Stop
             Write-StatusMessage -Message "Successfully converted to shared mailbox" -Type OK
         } catch {
-            Write-StatusMessage -Message "Failed to convert to shared mailbox" -Type ERROR
+            Write-StatusMessage -Message "Failed to convert to shared mailbox: $_" -Type ERROR
+            $script:failedSteps.Add('Shared mailbox conversion')
         }
 
         # Set forwarding if specified
@@ -1949,7 +2145,8 @@ function Set-TerminatedMailbox {
                 Set-Mailbox @mailboxParams
                 Write-StatusMessage -Message "Successfully set up mail forwarding" -Type OK
             } catch {
-                Write-StatusMessage -Message "Failed to set up mail forwarding" -Type ERROR
+                Write-StatusMessage -Message "Failed to set up mail forwarding: $_" -Type ERROR
+                $script:failedSteps.Add('Mail forwarding')
             }
         }
 
@@ -1971,7 +2168,8 @@ function Set-TerminatedMailbox {
                 $null = Add-MailboxPermission @mailboxPermissionParams
                 Write-StatusMessage -Message "Successfully granted full access permissions" -Type OK
             } catch {
-                Write-StatusMessage -Message "Failed to grant mailbox permissions" -Type ERROR
+                Write-StatusMessage -Message "Failed to grant mailbox permissions: $_" -Type ERROR
+                $script:failedSteps.Add('Mailbox access')
             }
         }
     } catch {
@@ -2026,7 +2224,8 @@ function Remove-UserFromEntraDirectoryRoles {
 
                     Write-StatusMessage -Message "Successfully removed from role: $roleName" -Type OK
                 } catch {
-                    Write-StatusMessage -Message "Failed to remove from role $roleName" -Type ERROR
+                    Write-StatusMessage -Message "Failed to remove from role ${roleName}: $_" -Type ERROR
+                    $script:failedSteps.Add("Directory role '$roleName'")
                 }
             }
         } catch {
@@ -2048,7 +2247,11 @@ function Remove-UserFromEntraGroups {
         $User,
 
         [Parameter()]
-        [string]$ExportPath
+        [string]$ExportPath,
+
+        # Stay in groups that assign licenses, for mailboxes that still need one
+        [Parameter()]
+        [switch]$KeepLicensedGroups
     )
 
     try {
@@ -2066,7 +2269,7 @@ function Remove-UserFromEntraGroups {
 
             # Filter out directory roles, dynamic groups, and on-prem synced groups (AD handles those)
             $filteredGroups = $groupObjects | Where-Object {
-                $_.'@odata.type' -ne '#microsoft.graph.directoryRole' -and
+                $_.'@odata.type' -eq '#microsoft.graph.group' -and
                 ($_.groupTypes -notcontains 'DynamicMembership') -and
                 (-not $_.onPremisesSyncEnabled)
             }
@@ -2077,10 +2280,12 @@ function Remove-UserFromEntraGroups {
                     Id              = $_.id
                     DisplayName     = $_.displayName
                     Mail            = $_.mail
-                    groupType       = if ($_.securityEnabled -eq $true) {
-                        'Security'
-                    } elseif ($_.groupTypes -contains 'Unified') {
+                    groupType       = if ($_.groupTypes -contains 'Unified') {
                         'Unified'
+                    } elseif ($_.mailEnabled -and $_.securityEnabled) {
+                        'Mail-Enabled Security'
+                    } elseif ($_.securityEnabled) {
+                        'Security'
                     } else {
                         'Distribution'
                     }
@@ -2093,7 +2298,7 @@ function Remove-UserFromEntraGroups {
             # Export groups if a path was provided
             if ($ExportPath) {
                 try {
-                    $All365Groups | Export-Csv -Path $ExportPath -NoTypeInformation -ErrorAction Stop
+                    $All365Groups | Export-Csv -Path $ExportPath -ErrorAction Stop
                     Write-StatusMessage -Message "Exported user groups to: $ExportPath" -Type OK
                 } catch {
                     Write-StatusMessage -Message "Failed to export user groups" -Type ERROR
@@ -2104,17 +2309,26 @@ function Remove-UserFromEntraGroups {
                 Write-StatusMessage -Message "Processing group: $($group.DisplayName)" -Type INFO
 
                 try {
-                    if ($group.securityEnabled -or $group.groupType -eq 'Unified') {
+                    if ($KeepLicensedGroups) {
+                        $groupLicenses = Invoke-RestMethod -Method GET -Uri "https://graph.microsoft.com/v1.0/groups/$($group.Id)?`$select=assignedLicenses" -Headers $script:GraphHeaders -ErrorAction Stop
+                        if (@($groupLicenses.assignedLicenses).Count -gt 0) {
+                            Write-StatusMessage -Message "Keeping membership of '$($group.DisplayName)': it assigns licenses and the mailbox still needs one" -Type WARN
+                            continue
+                        }
+                    }
+
+                    if ($group.groupType -in @('Security', 'Unified')) {
                         $uri = "https://graph.microsoft.com/v1.0/groups/$($group.Id)/members/$($User.Id)/`$ref"
                         $null = Invoke-RestMethod -Method DELETE -Uri $uri -Headers $script:GraphHeaders -ErrorAction Stop
                         Write-StatusMessage -Message "Removed from Security/Unified Group: $($group.DisplayName)" -Type OK
                     } else {
-                        # Fallback to Exchange Online for Distribution Groups
+                        # Distribution and mail-enabled security groups are managed through Exchange Online
                         Remove-DistributionGroupMember -Identity $group.Id -Member $User.Id -BypassSecurityGroupManagerCheck -Confirm:$false -ErrorAction Stop
-                        Write-StatusMessage -Message "Removed from Distribution Group: $($group.DisplayName)" -Type OK
+                        Write-StatusMessage -Message "Removed from $($group.groupType) Group: $($group.DisplayName)" -Type OK
                     }
                 } catch {
-                    Write-StatusMessage -Message "Failed to remove from group $($group.DisplayName)" -Type ERROR
+                    Write-StatusMessage -Message "Failed to remove from group $($group.DisplayName): $_" -Type ERROR
+                    $script:failedSteps.Add("Entra group '$($group.DisplayName)'")
                 }
             }
         } catch {
@@ -2181,7 +2395,7 @@ function Remove-UserGroupOwnership {
             # Export if requested
             if ($ExportPath) {
                 try {
-                    $AllOwnedGroups | Export-Csv -Path $ExportPath -NoTypeInformation -ErrorAction Stop
+                    $AllOwnedGroups | Export-Csv -Path $ExportPath -ErrorAction Stop
                     Write-StatusMessage -Message "Exported owned groups to: $ExportPath" -Type OK
                 } catch {
                     Write-StatusMessage -Message "Failed to export owned groups" -Type ERROR
@@ -2265,6 +2479,355 @@ function Remove-UserGroupOwnership {
     }
 }
 
+function Get-LicenseRemovalBlocker {
+    <#
+        .SYNOPSIS
+            Returns the reasons a mailbox still needs its license. No output means removal is safe.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$UserId,
+
+        [Parameter()]
+        [int]$MaxAttempts = 6,
+
+        [Parameter()]
+        [int]$RetryDelaySeconds = 10
+    )
+
+    try {
+        # The conversion can take a moment to show up
+        for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+            $mailbox = Get-Mailbox -Identity $UserId -ErrorAction Stop
+            if ("$($mailbox.RecipientTypeDetails)" -eq 'SharedMailbox') { break }
+            if ($attempt -lt $MaxAttempts) { Start-Sleep -Seconds $RetryDelaySeconds }
+        }
+
+        if ("$($mailbox.RecipientTypeDetails)" -ne 'SharedMailbox') {
+            "mailbox is not a shared mailbox (currently $($mailbox.RecipientTypeDetails))"
+        }
+        if ($mailbox.LitigationHoldEnabled) { "mailbox is on Litigation Hold" }
+
+        # '-' marks an exclusion from a policy; 'skp' and 'grp' are not mailbox holds
+        if (@($mailbox.InPlaceHolds | Where-Object { $_ -and $_ -notmatch '^(-|skp|grp)' }).Count -gt 0) {
+            "mailbox has an In-Place Hold or retention policy"
+        }
+        if ("$($mailbox.ArchiveStatus)" -eq 'Active') { "mailbox has an online archive" }
+
+        # No statistics means the mailbox has never been used
+        $statistics = Get-MailboxStatistics -Identity $UserId -ErrorAction Stop
+        if ($statistics) {
+            if ("$($statistics.TotalItemSize)" -match '\(([\d,.\s]+) bytes\)') {
+                $sizeBytes = [long]($Matches[1] -replace '\D')
+                if ($sizeBytes -ge 50GB) { "mailbox is $([math]::Round($sizeBytes / 1GB, 1)) GB (unlicensed limit is 50 GB)" }
+            } else {
+                "mailbox size could not be determined"
+            }
+        }
+    } catch {
+        "mailbox state could not be verified: $($_.Exception.Message)"
+    }
+}
+
+function Invoke-TerminationStep {
+    <#
+        .SYNOPSIS
+            Runs one step, recording a failure instead of letting it stop the remaining steps.
+    #>
+    param(
+        [Parameter(Mandatory)]
+        [string]$StepLabel,
+
+        [Parameter(Mandatory)]
+        [scriptblock]$StepAction
+    )
+
+    try {
+        & $StepAction
+    } catch {
+        Write-StatusMessage -Message "$StepLabel failed, continuing with remaining steps: $($_.Exception.Message)" -Type ERROR
+        $script:failedSteps.Add($StepLabel)
+    }
+}
+
+function Remove-UserInboxRules {
+    <#
+        .SYNOPSIS
+            Exports and removes inbox rules, which would otherwise keep running on the shared mailbox.
+        .NOTES
+            Built-in hidden rules are left alone. Hidden rules that forward or redirect mail are removed.
+    #>
+    param (
+        [Parameter(Mandatory)][string]$MailboxId,
+        [Parameter(Mandatory)][string]$ExportPath
+    )
+
+    $visibleRules = @(Get-InboxRule -Mailbox $MailboxId -ErrorAction Stop)
+    $visibleIds = @($visibleRules | ForEach-Object { "$($_.Identity)" })
+    $hiddenForwarding = @(Get-InboxRule -Mailbox $MailboxId -IncludeHidden -ErrorAction Stop | Where-Object {
+            "$($_.Identity)" -notin $visibleIds -and ($_.ForwardTo -or $_.RedirectTo -or $_.ForwardAsAttachmentTo)
+        })
+    $rules = $visibleRules + $hiddenForwarding
+
+    if ($rules.Count -eq 0) {
+        Write-StatusMessage -Message "No inbox rules to remove" -Type INFO
+        return
+    }
+
+    $rules | Select-Object Name, Enabled, Description, Identity,
+    @{ Name = 'ForwardTo'; Expression = { $_.ForwardTo -join '; ' } },
+    @{ Name = 'RedirectTo'; Expression = { $_.RedirectTo -join '; ' } },
+    @{ Name = 'ForwardAsAttachmentTo'; Expression = { $_.ForwardAsAttachmentTo -join '; ' } } |
+    Export-Csv -Path $ExportPath -ErrorAction Stop
+
+    foreach ($rule in $rules) {
+        try {
+            Remove-InboxRule -Identity $rule.Identity -Mailbox $MailboxId -Force -Confirm:$false -ErrorAction Stop
+            Write-StatusMessage -Message "Removed inbox rule: $($rule.Name)" -Type OK
+        } catch {
+            Write-StatusMessage -Message "Failed to remove inbox rule '$($rule.Name)': $_" -Type ERROR
+            $script:failedSteps.Add("Inbox rule '$($rule.Name)'")
+        }
+    }
+}
+
+function Get-UserEligibleRoles {
+    # Roles the user can activate through PIM. Eligibility that comes from a group ends with the membership.
+    param ([Parameter(Mandatory)][string]$UserId)
+
+    try {
+        $uri = "https://graph.microsoft.com/v1.0/roleManagement/directory/roleEligibilityScheduleInstances?`$filter=principalId eq '$UserId'"
+        $roles = @(Get-GraphItems -Uri $uri | Where-Object { $_.principalId -eq $UserId -and $_.memberType -ne 'Group' })
+    } catch {
+        if ("$($_.ErrorDetails.Message)" -match 'PremiumLicenseRequired') {
+            Write-StatusMessage -Message "Eligible roles are not in use here (no Entra ID P2 license)" -Type INFO
+            return
+        }
+        throw
+    }
+
+    foreach ($role in $roles) {
+        # The name is only for display, so the ID is shown if it cannot be read
+        $name = $role.roleDefinitionId
+        try {
+            $definition = Invoke-RestMethod -Method GET -Uri "https://graph.microsoft.com/v1.0/roleManagement/directory/roleDefinitions/$($role.roleDefinitionId)?`$select=displayName" -Headers $script:GraphHeaders -ErrorAction Stop
+            if ($definition.displayName) { $name = $definition.displayName }
+        } catch { Write-Verbose "Could not read the name of role $name" }
+        $role | Add-Member -NotePropertyName RoleName -NotePropertyValue $name -Force -PassThru
+    }
+}
+
+function Remove-UserEligibleRoles {
+    param ([Parameter(Mandatory)][string]$UserId)
+
+    $eligibleRoles = @(Get-UserEligibleRoles -UserId $UserId)
+    if ($eligibleRoles.Count -eq 0) { Write-StatusMessage -Message "No eligible admin roles to remove" -Type INFO }
+
+    foreach ($role in $eligibleRoles) {
+        try {
+            $null = Invoke-GraphWithRetry -Method POST -Uri 'https://graph.microsoft.com/v1.0/roleManagement/directory/roleEligibilityScheduleRequests' -Body @{
+                action           = 'adminRemove'
+                principalId      = $UserId
+                roleDefinitionId = $role.roleDefinitionId
+                directoryScopeId = $role.directoryScopeId
+                justification    = 'User termination'
+            }
+            Write-StatusMessage -Message "Removed eligible admin role: $($role.RoleName)" -Type OK
+        } catch {
+            Write-StatusMessage -Message "Failed to remove eligible admin role $($role.RoleName): $_" -Type ERROR
+            $script:failedSteps.Add("Eligible role $($role.RoleName)")
+        }
+    }
+}
+
+function Get-UserAppAccess {
+    # Direct app assignments and the user's own app consents. Access through a group ends with the membership.
+    param ([Parameter(Mandatory)][string]$UserId)
+
+    Get-GraphItems -Uri "https://graph.microsoft.com/v1.0/users/$UserId/appRoleAssignments" |
+    Where-Object { $_.principalType -eq 'User' -and $_.principalId -eq $UserId } |
+    ForEach-Object { [PSCustomObject]@{ Kind = 'App assignment'; Name = $_.resourceDisplayName; Detail = $_.appRoleId; Path = "users/$UserId/appRoleAssignments/$($_.id)" } }
+
+    Get-GraphItems -Uri "https://graph.microsoft.com/v1.0/oauth2PermissionGrants?`$filter=principalId eq '$UserId'" |
+    Where-Object { $_.principalId -eq $UserId } |
+    ForEach-Object { [PSCustomObject]@{ Kind = 'App consent'; Name = $_.clientId; Detail = "$($_.scope)".Trim(); Path = "oauth2PermissionGrants/$($_.id)" } }
+}
+
+function Remove-UserAppAccess {
+    param (
+        [Parameter(Mandatory)][string]$UserId,
+        [Parameter(Mandatory)][string]$ExportPath
+    )
+
+    $appAccess = @(Get-UserAppAccess -UserId $UserId)
+    if ($appAccess.Count -eq 0) {
+        Write-StatusMessage -Message "No direct app access to remove" -Type INFO
+        return
+    }
+    $appAccess | Export-Csv -Path $ExportPath -ErrorAction Stop
+
+    foreach ($access in $appAccess) {
+        try {
+            $null = Invoke-GraphWithRetry -Method DELETE -Uri "https://graph.microsoft.com/v1.0/$($access.Path)"
+            Write-StatusMessage -Message "Removed $($access.Kind.ToLower()): $($access.Name)" -Type OK
+        } catch {
+            Write-StatusMessage -Message "Failed to remove $($access.Kind.ToLower()) $($access.Name): $_" -Type ERROR
+            $script:failedSteps.Add("$($access.Kind) '$($access.Name)'")
+        }
+    }
+}
+
+function Get-UserManagedDevices {
+    # The user is checked again here, so a filter that is ignored can never select someone else's device
+    param ([Parameter(Mandatory)][string]$UserId)
+
+    Get-GraphItems -Uri "https://graph.microsoft.com/v1.0/deviceManagement/managedDevices?`$filter=userId eq '$UserId'" |
+    Where-Object { $_.id -and $_.userId -eq $UserId }
+}
+
+function Get-DeviceCleanupAction {
+    # Only devices Intune marks as company-owned are ever wiped
+    param ($Device, [string]$DeviceAction)
+
+    if ($DeviceAction -eq 'Wipe' -and $Device.managedDeviceOwnerType -eq 'company') { return 'wipe' }
+    return 'retire'
+}
+
+function Invoke-DeviceCleanup {
+    param (
+        [Parameter(Mandatory)][array]$Devices,
+        [Parameter(Mandatory)][ValidateSet('Retire', 'Wipe')][string]$DeviceAction
+    )
+
+    foreach ($device in $Devices) {
+        $action = Get-DeviceCleanupAction -Device $device -DeviceAction $DeviceAction
+        try {
+            $request = @{ Method = 'POST'; Uri = "https://graph.microsoft.com/v1.0/deviceManagement/managedDevices/$($device.id)/$action" }
+            if ($action -eq 'wipe') { $request.Body = @{ keepEnrollmentData = $false; keepUserData = $false } }
+            $null = Invoke-GraphWithRetry @request
+            Write-StatusMessage -Message "Sent $action to $($device.deviceName). It runs when the device next checks in." -Type OK
+        } catch {
+            Write-StatusMessage -Message "Failed to $action $($device.deviceName): $_" -Type ERROR
+            $script:failedSteps.Add("Device $action '$($device.deviceName)'")
+        }
+    }
+}
+
+function Wait-UntilStart {
+    param ([Parameter(Mandatory)][datetime]$StartAt)
+
+    Write-StatusMessage -Message "Waiting until $($StartAt.ToString('yyyy-MM-dd HH:mm')). Keep this window open and the computer awake. Press Ctrl+C to cancel." -Type WARN
+    while (($remaining = $StartAt - (Get-Date)).TotalSeconds -gt 0) {
+        Write-Progress -Activity "Waiting to start" -Status "Starts in $([Math]::Floor($remaining.TotalHours))h $($remaining.Minutes)m"
+        Start-Sleep -Seconds ([Math]::Max(1, [Math]::Min(30, [Math]::Floor($remaining.TotalSeconds))))
+    }
+    Write-Progress -Activity "Waiting to start" -Completed
+}
+
+function Format-PlanColumns {
+    # Lists names in two columns, read top to bottom. Long names and warnings get a line of their own.
+    param ([string[]]$Items, [int]$Width = 40)
+
+    $short = @($Items | Where-Object { $_ -and $_.Length -lt $Width -and $_ -notlike '!*' })
+    $rows = [Math]::Ceiling($short.Count / 2)
+    for ($i = 0; $i -lt $rows; $i++) {
+        $right = if ($i + $rows -lt $short.Count) { $short[$i + $rows] }
+        "$($short[$i].PadRight($Width))$right".TrimEnd()
+    }
+    $Items | Where-Object { $_ -and ($_.Length -ge $Width -or $_ -like '!*') }
+}
+
+function Show-Plan {
+    # Prints the preview in sections and adds it to the run log. Lines that start with ! are shown in yellow.
+    param ([string]$Title, [System.Collections.IDictionary]$Sections)
+
+    Write-Host "`n$Title`n$('=' * 78)" -ForegroundColor Cyan
+    $logText = @($Title)
+    foreach ($name in $Sections.Keys) {
+        Write-Host "`n$name" -ForegroundColor Cyan
+        $logText += '', $name
+        foreach ($line in $Sections[$name]) {
+            Write-Host "  $line" -ForegroundColor $(if ("$line" -like '!*') { 'Yellow' } else { 'White' })
+            $logText += "  $line"
+        }
+    }
+    $script:RunLog.Add("[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] [SUMMARY] $($logText -join "`r`n")")
+}
+
+function Show-TerminationPlan {
+    # Reads the current state and lists what the run will do, for Preview and live runs. Makes no changes.
+    param (
+        [Parameter(Mandatory)][hashtable]$UserInfo,
+        [Parameter(Mandatory)]$Request,
+        [array]$Devices,
+        [array]$ReadinessProblems
+    )
+
+    # A failed read is listed as such, so it is never mistaken for "nothing to do"
+    $read = {
+        param ([scriptblock]$Action)
+        try { $items = @(& $Action | Where-Object { $_ } | Sort-Object); if ($items) { $items } else { 'none' } } catch { "! COULD NOT BE READ: $($_.Exception.Message)" }
+    }
+    $userId = $UserInfo.selectMgUser.Id
+    $memberOf = @(); $memberError = $null
+    try { $memberOf = @(Get-GraphItems -Uri "https://graph.microsoft.com/v1.0/users/$userId/memberOf") } catch { $memberError = $_ }
+    $listMembers = { param ($Type) if ($memberError) { throw $memberError }; $memberOf | Where-Object { $_.'@odata.type' -eq $Type -and $_.groupTypes -notcontains 'DynamicMembership' } | ForEach-Object displayName }
+
+    # The conversion to a shared mailbox has not happened yet, so that reason does not apply here
+    $blockers = @(Get-LicenseRemovalBlocker -UserId $userId -MaxAttempts 1 | Where-Object { $_ -notlike 'mailbox is not a shared mailbox*' })
+
+    $valueOrNobody = { param ($Value) if ($Value) { $Value } else { 'nobody' } }
+    $sections = [ordered]@{
+        'PERSON'                       = @(
+            "Name          $($UserInfo.selectMgUser.DisplayName)"
+            "Email         $($UserInfo.selectMgUser.UserPrincipalName)"
+            "Start         $(if ($Request.StartAt) { $Request.StartAt.ToString('yyyy-MM-dd HH:mm') } else { 'Immediately' })"
+        )
+        'ACCOUNT'                      = @(
+            'Entra         Disable, sign out everywhere, remove sign-in methods'
+            if ($UserInfo.selectUserFromAD) {
+                'AD            Disable, reset password, clear details, remove from all groups'
+                "Move to       $($UserInfo.selectDestinationOU)"
+            } else { 'AD            No account' }
+            "Synced by AD  $(if ($UserInfo.OnPremisesSyncEnabled -eq $true) { 'Yes' } else { 'No' })"
+            if ($UserInfo.AccountNotLinked) { '! The AD account is not linked to the Entra user. Both will be disabled.' }
+            'ConnectWise   Disable the member, if there is one'
+            "Notify        $(if ($script:TestMode) { 'Skipped, as chosen on the form' } else { 'Emails and 8x8 ticket' })"
+        )
+        'MAILBOX AND ONEDRIVE'         = @(
+            "Mailbox       Convert '$($UserInfo.selectMailbox.DisplayName)' to shared"
+            "Forward to    $(& $valueOrNobody $Request.InputUserFWD)"
+            "Full access   $(& $valueOrNobody $Request.InputUserFullControl)"
+            "Meetings      $(if ($Request.CancelMeetings) { 'Cancel the ones they organized' } else { 'Leave as they are' })"
+            "OneDrive      Access for $(& $valueOrNobody $Request.InputUserOneDriveAccess)$(if ($Request.SetOneDriveReadOnly) { ', set to read-only' })"
+            if ($Request.SetOOO) {
+                'Auto-reply    To people outside the company:'
+                $Request.OutOfOfficeMessage -split '\r?\n' | ForEach-Object { "              $_" }
+            } else { 'Auto-reply    None' }
+        )
+        'INBOX RULES TO REMOVE'        = @(Format-PlanColumns @(& $read { Get-InboxRule -Mailbox $userId -ErrorAction Stop | ForEach-Object Name }))
+        'INTUNE DEVICES'               = @(
+            if ($Request.DeviceAction -eq 'None') { 'Leave as they are' } elseif ($Devices) {
+                foreach ($device in $Devices) {
+                    if ((Get-DeviceCleanupAction -Device $device -DeviceAction $Request.DeviceAction) -eq 'wipe') { "! WIPE $($device.deviceName)" } else { "Retire $($device.deviceName)" }
+                }
+            } else { 'none found' }
+        )
+        'LICENSES'                     = @(
+            if ($blockers) { '! KEPT, because:'; $blockers | ForEach-Object { "!   $_" } } else {
+                Format-PlanColumns @(& $read { (Invoke-GraphWithRetry -Uri "https://graph.microsoft.com/v1.0/users/$userId/licenseDetails").value.skuPartNumber })
+            }
+        )
+        'ADMIN ROLES TO REMOVE'        = @(Format-PlanColumns @(& $read { & $listMembers '#microsoft.graph.directoryRole' }))
+        'ELIGIBLE (PIM) ROLES TO REMOVE' = @(Format-PlanColumns @(& $read { Get-UserEligibleRoles -UserId $userId | ForEach-Object RoleName }))
+        'APP ACCESS TO REMOVE'         = @(Format-PlanColumns @(& $read { Get-UserAppAccess -UserId $userId | ForEach-Object { "$($_.Kind): $($_.Name)" } }))
+        'GROUPS TO REMOVE THEM FROM'   = @(Format-PlanColumns @(& $read { & $listMembers '#microsoft.graph.group' }))
+        'PROBLEMS'                     = @(if ($ReadinessProblems) { $ReadinessProblems | ForEach-Object { "! $_" } } else { 'none' })
+    }
+    Show-Plan -Title $(if ($script:PreviewMode) { 'PREVIEW: nothing has been changed' } else { 'REVIEW: this will be done for REAL' }) -Sections $sections
+}
+
 function Remove-UserLicenses {
     [CmdletBinding()]
     param(
@@ -2294,7 +2857,7 @@ function Remove-UserLicenses {
 
             if ($ExportPath) {
                 try {
-                    $licenseDetails | Export-Csv -Path $ExportPath -NoTypeInformation -ErrorAction Stop
+                    $licenseDetails | Export-Csv -Path $ExportPath -ErrorAction Stop
                     Write-StatusMessage -Message "Exported user licenses to: $ExportPath" -Type OK
                 } catch {
                     Write-StatusMessage -Message "Failed to export user licenses" -Type ERROR
@@ -2389,6 +2952,7 @@ function Remove-UserLicenses {
                     Write-StatusMessage -Message "The following licenses could not be removed after $MaxRetries attempts:" -Type ERROR
                     foreach ($license in $failedLicenses) {
                         Write-StatusMessage -Message "- $($license.skuPartNumber)" -Type ERROR
+                        $script:failedSteps.Add("License '$($license.skuPartNumber)'")
                     }
                 }
             }
@@ -2446,13 +3010,10 @@ function Set-TerminatedOneDrive {
                 Set-PnPTenantSite -Url $UserOneDriveURL -Owners $OneDriveUser -ErrorAction Stop
                 Write-StatusMessage -Message "Successfully granted OneDrive access" -Type OK
                 Write-StatusMessage -Message "OneDrive URL: $UserOneDriveURL" -Type INFO
-
-                do {
-                    $response = Read-Host "Please copy the OneDrive URL above. Have you copied it? (y/n)"
-                } while ($response -notmatch '^[yY]$')
-
+                $script:OneDriveUrl = $UserOneDriveURL  # Shown again in the final summary
             } catch {
                 Write-StatusMessage -Message "Failed to grant OneDrive access: $_" -Type ERROR
+                $script:failedSteps.Add('OneDrive access')
             }
         }
 
@@ -2462,13 +3023,16 @@ function Set-TerminatedOneDrive {
                 Write-StatusMessage -Message "Setting OneDrive to read-only" -Type INFO
                 Set-PnPTenantSite -Url $UserOneDriveURL -LockState ReadOnly -ErrorAction Stop
                 Write-StatusMessage -Message "Successfully set OneDrive to read-only" -Type OK
+                $script:OneDriveIsReadOnly = $true
             } catch {
                 Write-StatusMessage -Message "Failed to set OneDrive to read-only: $_" -Type ERROR
+                $script:failedSteps.Add('OneDrive read-only')
             }
         }
 
     } catch {
         Write-StatusMessage -Message "Error processing OneDrive configuration: $_" -Type ERROR
+        $script:failedSteps.Add('OneDrive configuration')
     } finally {
         # Disconnect from SharePoint if we connected
         if (Get-PnPConnection -ErrorAction SilentlyContinue) {
@@ -2515,7 +3079,7 @@ function Invoke-ConnectWiseManageAPI {
 
         [object]$Body,
 
-        [string]$BaseUrl = "https://service.mycompass.cloud",
+        [string]$BaseUrl = (Get-ConfigValue 'ConnectWiseManage.BaseUrl' 'https://service.mycompass.cloud'),
         [string]$Version = "v4_6_release/apis/3.0",
         [string]$ContentType = 'application/json',
 
@@ -2596,6 +3160,15 @@ function Disable-ConnectwisePSAMember {
 
         $getTermMember = Invoke-ConnectWiseManageAPI @getTermMemberParameters
 
+        # A failed lookup is not the same as "not in PSA"
+        if (-not $getTermMember.Success) {
+            return @{
+                Success = $false
+                Reason  = 'LookupFailed'
+                Error   = [System.Exception]::new("Member lookup failed, check PSA manually: $($getTermMember.Error.Message)")
+            }
+        }
+
         if ($getTermMember.Content.Count -gt 1) {
             return @{
                 Success = $false
@@ -2657,78 +3230,97 @@ function Start-Finalize {
         [array]
         $FallbackOwnerGroups,
         [Parameter()]
-        [hashtable]$PSAMemberDisableResults
+        [hashtable]$PSAMemberDisableResults,
+
+        [bool]$HasADAccount,
+
+        [bool]$SetOneDriveReadOnly,
+
+        [bool]$SetAutoReply,
+
+        # Vanta and Salesforce: $true if sent, $null if Salesforce was not needed. Ticket: the 8x8 ticket number.
+        [hashtable]$Notifications = @{},
+
+        # Log entries before this one were already shown on the review screen
+        [int]$FirstLogEntry
     )
 
-    # Build summary parts
-    $summaryParts = @(
-        "Summary of Actions:",
-        "----------------------------------------",
-        "$($User.displayName) should now be offboarded unless any errors occurred during the process.",
-        "If any info below is blank then something went wrong in the script.",
-        "User Termination Status:",
-        "- EntraID: $($User.Id)",
-        "- Display Name: $($User.displayName)",
-        "- Email Address: $($User.mail)"
-    )
+    # True when none of these steps failed. Names can contain wildcards.
+    $worked = { param ([string[]]$Steps) foreach ($step in $Steps) { if (@($script:failedSteps) -like $step) { return $false } }; $true }
 
-    if ($PSAMemberDisableResults) {
-        if ($PSAMemberDisableResults.Success) {
-            $summaryParts += "- ConnectWise PSA Member: Successfully disabled"
-        } else {
-            $msg = "- ConnectWise PSA Member: $($PSAMemberDisableResults.Error.Message)"
-            if ($PSAMemberDisableResults.Reason -eq 'NotFound') {
-                $summaryParts += "$msg (skipped - not in PSA)"
-            } else {
-                $summaryParts += "Failed to disable - $msg"
+    # Everything that went wrong after the review screen. Retries are left out: a retry that fails is reported separately.
+    $problems = @($script:RunLog | Select-Object -Skip $FirstLogEntry | ForEach-Object {
+            if ($_ -match '^\[[^\]]+\] \[(?:WARN|ERROR)\] ([^\r\n]+)') { $Matches[1] }
+        } | Where-Object { $_ -notmatch '^Stack Trace|will retry later$| on retry$' } | Select-Object -Unique)
+
+    $sections = [ordered]@{
+        'PERSON'                = @(
+            "Name          $($User.displayName)"
+            "Email         $($User.mail)"
+            "Entra ID      $($User.Id)"
+        )
+        'ACCOUNT'               = @(
+            if (& $worked 'Disable Entra account') { 'Entra         Disabled' } else { '! ENTRA ACCOUNT MAY STILL BE ENABLED' }
+            if (-not $HasADAccount) { 'AD            No account' }
+            elseif (& $worked 'Disable AD account') { 'AD            Disabled' }
+            else { '! AD ACCOUNT MAY STILL BE ENABLED' }
+            if (& $worked 'Session revocation', 'Session cleanup') { 'Sessions      Signed out everywhere' } else { '! They may still be signed in somewhere' }
+            if (& $worked 'Entra group*', 'AD group*') { 'Groups        Removed' } else { '! Some groups were not removed' }
+            if (& $worked 'Directory role*', 'Eligible*') { 'Admin roles   Removed, if there were any' } else { '! Some admin roles were not removed' }
+            if (-not (& $worked 'License removal (skipped*')) { '! Licenses kept, to protect the mailbox' }
+            elseif (& $worked 'License*') { 'Licenses      Removed' }
+            else { '! Some licenses were not removed' }
+            if ($PSAMemberDisableResults.Success) { 'ConnectWise   Disabled' }
+            elseif ($PSAMemberDisableResults.Reason -eq 'NotFound') { 'ConnectWise   No active member' }
+            else { '! ConnectWise member was not disabled' }
+        )
+        'MAILBOX AND ONEDRIVE'  = @(
+            if (& $worked 'Shared mailbox conversion', 'Exchange tasks') { 'Mailbox       Converted to shared' } else { '! Mailbox was not converted to shared' }
+            if (-not $SetUserMailFWD) { 'Forward to    nobody' }
+            elseif (& $worked 'Mail forwarding', 'Exchange tasks') { "Forward to    $SetUserMailFWD" }
+            else { "! Mail is not forwarded to $SetUserMailFWD" }
+            if (-not $GrantUserFullControl) { 'Full access   nobody' }
+            elseif (& $worked 'Mailbox access', 'Exchange tasks') { "Full access   $GrantUserFullControl" }
+            else { "! Mailbox access was not given to $GrantUserFullControl" }
+            if (-not $SetAutoReply) { 'Auto-reply    None' }
+            elseif (& $worked 'Out of Office message') { 'Auto-reply    On, for people outside the company' }
+            else { '! The out of office reply was not set' }
+            if (-not $GrantUserOneDriveAccess) { 'OneDrive      Access for nobody' }
+            elseif ($script:OneDriveUrl) { "OneDrive      Access for $GrantUserOneDriveAccess"; "OneDrive URL  $script:OneDriveUrl" }
+            else { "! OneDrive access was not given to $GrantUserOneDriveAccess" }
+            if ($SetOneDriveReadOnly) { if ($script:OneDriveIsReadOnly) { 'Read-only     OneDrive is read-only' } else { '! OneDrive was not set to read-only' } }
+        )
+        'NOTIFICATIONS'         = @(
+            if ($script:TestMode) { 'Skipped, as chosen on the form' } else {
+                if ($Notifications.Vanta) { 'Vanta email   Sent' } else { '! The Vanta email was not sent' }
+                if ($Notifications.Salesforce) { 'Salesforce    Email sent' } elseif ($null -ne $Notifications.Salesforce) { '! The Salesforce email was not sent' }
+                if ($Notifications.Ticket) { "8x8           Ticket #$($Notifications.Ticket) created" } else { '! 8x8 ticket was not created' }
             }
-        }
-
-        if ($GrantUserFullControl) {
-            $summaryParts += "- Mailbox access granted to: $GrantUserFullControl"
-        }
-        if ($SetUserMailFWD) {
-            $summaryParts += "- Mail forwarded to: $SetUserMailFWD"
-        }
-        if ($GrantUserOneDriveAccess) {
-            $summaryParts += "- OneDrive access granted to: $GrantUserOneDriveAccess"
-        }
-        if ($ExportPath) {
-            $summaryParts += "- Attributes, Groups and licenses exported to: $ExportPath"
-        }
-
-        # Add fallback owner group info
-        if ($FallbackOwnerGroups) {
-            $summaryParts += ""
-            $summaryParts += "Groups where fallback owner was added:"
-            $summaryParts += "----------------------------------------"
-
-            foreach ($g in $FallbackOwnerGroups) {
-                if ($g.DisplayName) {
-                    $summaryParts += "- $($g.DisplayName) ($($g.Id))"
-                } else {
-                    $summaryParts += "- $g"
-                }
-            }
-        }
-
-        $summaryParts += "----------------------------------------"
-        $summaryMessage = $summaryParts -join "`n"
-
-        Write-StatusMessage -Message $summaryMessage -Type SUMMARY
-
-        # Show duration
-        $endTime = Get-Date
-        $duration = $endTime - $startTime
-        Write-StatusMessage "Script completed in $($duration.TotalMinutes.ToString('F2')) minutes" -Type INFO
-
-        # Give user time to read/copy the summary
-        Write-Host "`nPress Enter to exit..." -ForegroundColor Cyan
-        Read-Host | Out-Null
+        )
     }
+    if ($FallbackOwnerGroups) {
+        $sections['GROUPS GIVEN THE FALLBACK OWNER'] = @(Format-PlanColumns @($FallbackOwnerGroups | ForEach-Object { if ($_.DisplayName) { $_.DisplayName } else { "$_" } }))
+    }
+    $sections['PROBLEMS'] = @(if ($problems) { $problems | ForEach-Object { "! $_" } } else { 'none' })
+    if ($script:failedSteps.Count -gt 0) {
+        $sections['WHAT TO FINISH BY HAND'] = @($script:failedSteps | Select-Object -Unique | ForEach-Object { "! $_" })
+    }
+    $sections['BACKUP FILES'] = @($ExportPath)
+
+    $outcome = if ($script:failedSteps.Count -gt 0) { 'NOT FINISHED, FOLLOW-UP NEEDED' } elseif ($problems) { 'DONE, WITH WARNINGS' } else { 'DONE' }
+    Show-Plan -Title "$($outcome): termination of $($User.displayName)" -Sections $sections
+
+    # Show duration
+    $duration = (Get-Date) - $startTime
+    Write-Host ""
+    Write-StatusMessage "Script completed in $($duration.TotalMinutes.ToString('F2')) minutes" -Type INFO
+
+    # Give user time to read/copy the summary
+    Write-Host "`nPress Enter to exit..." -ForegroundColor Cyan
+    Read-Host | Out-Null
 }
 
-Write-Host "`r  [✓] Functions loaded" -ForegroundColor Green
+Write-Host "`r  [✓] Functions loaded    " -ForegroundColor Green
 
 #Region Main Execution
 
@@ -2751,7 +3343,8 @@ $progressSteps = @(
 )
 $script:totalSteps = $progressSteps.Count
 $script:currentStep = 0
-Write-Host "`r  [✓] Progress tracking initialized" -ForegroundColor Green
+$script:failedSteps = [System.Collections.Generic.List[string]]::new()
+Write-Host "`r  [✓] Progress tracking initialized    " -ForegroundColor Green
 
 try {
     Write-Host "`n  Beginning User Termination..." -ForegroundColor Cyan
@@ -2782,7 +3375,42 @@ try {
         Exit-Script -Message "Operation cancelled by user" -ExitCode Cancelled
     }
 
-    if ($result.TestModeEnabled) { $script:TestMode = $true }
+    if ($result.TestModeEnabled) {
+        $script:TestMode = $true
+        if (-not $script:PreviewMode) { Write-StatusMessage -Message "Notifications will be skipped. Everything else is done for REAL." -Type WARN }
+    }
+    if ($script:PreviewMode) { Write-StatusMessage -Message "PREVIEW: nothing will be changed." -Type WARN }
+    $script:RunSubject = $result.InputUser.Trim()
+    $script:TicketNumber = $result.TicketNumber
+
+    $psaTokenParameters = @{
+        CompanyId  = $config.ConnectWiseManage.CompanyId
+        PublicKey  = Get-ConfigSecret -Name 'Compass-ConnectWisePublicKey' -Fallback $config.ConnectWiseManage.PublicKey
+        PrivateKey = Get-ConfigSecret -Name 'Compass-ConnectWisePrivateKey' -Fallback $config.ConnectWiseManage.PrivateKey
+        ClientId   = $config.ConnectWiseManage.ClientId
+    }
+    $psaHeaders = Get-ConnectWiseManageToken @psaTokenParameters
+    $script:PsaHeaders = $psaHeaders
+
+    # Check permissions and ConnectWise before the confirmation prompt
+    $directoryWrite = 'Directory.ReadWrite.All'
+    $neededPermissions = @{
+        'disable users'               = @('User.ReadWrite.All', $directoryWrite)
+        'remove licenses'             = @('LicenseAssignment.ReadWrite.All', 'User.ReadWrite.All', $directoryWrite)
+        'remove from groups'          = @('GroupMember.ReadWrite.All', 'Group.ReadWrite.All', $directoryWrite)
+        'remove sign-in methods'      = @('UserAuthenticationMethod.ReadWrite.All')
+        'remove eligible admin roles' = @('RoleEligibilitySchedule.ReadWrite.Directory')
+        'remove app assignments'      = @('AppRoleAssignment.ReadWrite.All')
+        'remove app consents'         = @('DelegatedPermissionGrant.ReadWrite.All')
+    }
+    if ($result.DeviceAction -ne 'None') {
+        $neededPermissions['list Intune devices'] = @('DeviceManagementManagedDevices.Read.All', 'DeviceManagementManagedDevices.ReadWrite.All')
+        $neededPermissions['retire or wipe Intune devices'] = @('DeviceManagementManagedDevices.PrivilegedOperations.All')
+    }
+    $readinessProblems = @(Test-RunReadiness -Permissions $neededPermissions)
+    foreach ($problem in $readinessProblems) { Write-StatusMessage -Message $problem -Type WARN }
+    if ($readinessProblems.Count -eq 0) { Write-StatusMessage -Message "Permissions and ConnectWise access look good" -Type OK }
+
     # Optional fields - use $null for unset values
     $GrantUserFullControl = if ($result.InputUserFullControl) { $result.InputUserFullControl.Trim() } else { $null }
     $SetUserMailFWD = if ($result.InputUserFWD) { $result.InputUserFWD.Trim() } else { $null }
@@ -2801,6 +3429,7 @@ try {
         } catch {
             Write-StatusMessage -Message "Invalid OneDrive access user specified: $_" -Type 'ERROR'
             Write-StatusMessage -Message "OneDrive access grant will be skipped. Please assign OneDrive access manually after the script completes." -Type 'WARN'
+            $readinessProblems += "OneDrive access for '$GrantUserOneDriveAccess' will be skipped: no valid mailbox found"
             $GrantUserOneDriveAccess = $null
         }
     }
@@ -2815,36 +3444,136 @@ try {
         -UserPropertiesPath $userPropertiesPath `
         -ADGroupsPath $adGroupsPath
 
-    # Extract variables for use in the rest of the script
-
-    # Step: AD Tasks
-    if ($UserInfo.OnPremisesSyncEnabled -eq $true) {
-        Write-ProgressStep -StepName 'AD Tasks'
-        Disable-ADUser -UserFromAD $userInfo.selectUserFromAD -DestinationOU $userInfo.selectDestinationOU
-        Remove-ADUserGroups -ADUser $userInfo.selectUserFromAD
+    # Find Intune devices now, so a wipe is confirmed against the actual list
+    $managedDevices = @()
+    if ($result.DeviceAction -ne 'None') {
+        try {
+            $managedDevices = @(Get-UserManagedDevices -UserId $UserInfo.selectMgUser.Id)
+            if ($managedDevices.Count -eq 0) { Write-StatusMessage -Message "No Intune devices found for this user" -Type INFO }
+        } catch {
+            Write-StatusMessage -Message "Could not list Intune devices, so none will be retired or wiped: $_" -Type ERROR
+            $script:failedSteps.Add('Intune devices')
+        }
     }
 
-    if ($UserInfo.OnPremisesSyncEnabled -ne $true -or $UserInfo.AccountNotLinked -eq $true) {
-        Write-ProgressStep -StepName 'Disable Entra User'
-        Disable-GraphUser -User $UserInfo.selectMgUser
+    # Preview and live runs show the same details
+    if ($script:failedSteps.Count -gt 0) { $readinessProblems += "Intune devices could not be listed" }
+    Write-StatusMessage -Message "Reading what will be changed..." -Type INFO
+    Show-TerminationPlan -UserInfo $UserInfo -Request $result -Devices $managedDevices -ReadinessProblems $readinessProblems
+
+    if ($script:PreviewMode) {
+        Write-Host "`nPress Enter to exit..." -ForegroundColor Cyan
+        Read-Host | Out-Null
+        Exit-Script -Message "Preview finished. Nothing was changed." -ExitCode Success
+    }
+
+    Write-Host ""
+    Write-StatusMessage -Message "Please review the details above carefully" -Type WARN
+    if ((Read-Host "Do you want to terminate $($UserInfo.selectMgUser.DisplayName)? (Y/N)") -ne 'y') {
+        Exit-Script -Message "User termination cancelled by user. Did not enter 'Y'" -ExitCode Cancelled
+    }
+
+    $devicesToWipe = @($managedDevices | Where-Object { (Get-DeviceCleanupAction -Device $_ -DeviceAction $result.DeviceAction) -eq 'wipe' })
+    if ($devicesToWipe.Count -gt 0) {
+        Write-StatusMessage -Message "These devices will be ERASED: $(@($devicesToWipe | ForEach-Object { "$($_.deviceName) ($($_.operatingSystem), serial $($_.serialNumber))" }) -join '; ')" -Type WARN
+        if ((Read-Host "Type WIPE to confirm. Anything else stops the script before any changes") -cne 'WIPE') {
+            Exit-Script -Message "Wipe was not confirmed. Nothing was changed." -ExitCode Cancelled
+        }
+    }
+
+    # Filled in later and shown in the final summary
+    $firstLogEntry = $script:RunLog.Count
+    $vantaEmailSent = $false
+    $salesforceEmailSent = $null
+    $8x8TicketResults = $null
+
+    $UserInfo.EntraAttributesBackedUp = Export-TerminationBackup -UserInfo $UserInfo
+
+    # All questions are answered. Wait for the start time, then sign in again because the tokens may have expired.
+    if ($result.StartAt) {
+        Wait-UntilStart -StartAt $result.StartAt
+        $script:GraphHeaders = Get-GraphToken -TenantId $($config.Graph.TenantId) -ClientId $($config.Graph.AppId) -ClientCert (Get-ServiceCert $($Config.Graph.CertificateSubject))
+        Disconnect-ExchangeOnline -Confirm:$false
+        Connect-ExchangeOnline -AppId $($config.ExchangeOnline.AppId) -Organization $Organization -CertificateThumbprint (Get-ServiceCert $($Config.ExchangeOnline.CertificateSubject)).Thumbprint -ShowBanner:$false
+
+        # Pick up AD group changes made while waiting
+        if ($UserInfo.selectUserFromAD) {
+            try {
+                $UserInfo.selectUserFromAD = Get-ADUser -Identity $UserInfo.selectUserFromAD.SamAccountName -Properties MemberOf -ErrorAction Stop
+            } catch {
+                Write-StatusMessage -Message "Could not refresh the AD account, using the details from earlier: $_" -Type WARN
+            }
+        }
+    }
+    $script:ChangesStarted = $true
+
+    # Step: AD Tasks
+    # Runs whenever an AD account was found, including one that is not linked to the Entra user
+    if ($UserInfo.selectUserFromAD) {
+        Write-ProgressStep -StepName 'AD Tasks'
+        Invoke-TerminationStep -StepLabel 'Disable AD account' -StepAction {
+            Disable-ADUser -UserFromAD $userInfo.selectUserFromAD -DestinationOU $userInfo.selectDestinationOU
+        }
+    }
+
+    # Synced users are disabled here too, so they are not left enabled until the next AD sync
+    Write-ProgressStep -StepName 'Disable Entra User'
+    Invoke-TerminationStep -StepLabel 'Disable Entra account' -StepAction {
+        if ($UserInfo.OnPremisesSyncEnabled -eq $true) {
+            Disable-GraphUser -User $UserInfo.selectMgUser -AccountOnly
+        } else {
+            Disable-GraphUser -User $UserInfo.selectMgUser -KeepAttributes:(-not $UserInfo.EntraAttributesBackedUp)
+        }
     }
 
     # Step: Azure/Entra Tasks
     Write-ProgressStep -StepName 'Session Cleanup'
-    Remove-UserSessions -User $UserInfo.selectMgUser
+
+    # Before session cleanup, which disables the user's devices in Entra
+    if ($managedDevices.Count -gt 0) {
+        Invoke-TerminationStep -StepLabel 'Intune devices' -StepAction {
+            Invoke-DeviceCleanup -Devices $managedDevices -DeviceAction $result.DeviceAction
+        }
+    }
+
+    Invoke-TerminationStep -StepLabel 'Session cleanup' -StepAction {
+        Remove-UserSessions -User $UserInfo.selectMgUser
+    }
+
+    if ($UserInfo.selectUserFromAD) {
+        Invoke-TerminationStep -StepLabel 'AD group removal' -StepAction {
+            Remove-ADUserGroups -ADUser $userInfo.selectUserFromAD
+        }
+    }
 
     # Set Out of Office Message
     if ($result.setOOO) {
-        Set-MailboxAutoReplyConfiguration `
-            -Identity $result.InputUser `
-            -AutoReplyState Enabled `
-            -ExternalMessage $result.OutOfOfficeMessage `
-            -InternalMessage $null `
-            -ExternalAudience All
+        Invoke-TerminationStep -StepLabel 'Out of Office message' -StepAction {
+            # Exchange treats the message as HTML, so line breaks and characters like & must be converted
+            $autoReplyHtml = [System.Net.WebUtility]::HtmlEncode($result.OutOfOfficeMessage) -replace '\r?\n', '<br>'
+            Set-MailboxAutoReplyConfiguration `
+                -Identity $UserInfo.selectMgUser.Id `
+                -AutoReplyState Enabled `
+                -ExternalMessage $autoReplyHtml `
+                -InternalMessage $null `
+                -ExternalAudience All
+        }
     }
 
     # Step: Convert to SharedMailbox, Set forwarding/grant access
     Write-ProgressStep -StepName 'Exchange Tasks'
+
+    Invoke-TerminationStep -StepLabel 'Inbox rule removal' -StepAction {
+        Remove-UserInboxRules -MailboxId $UserInfo.selectMgUser.Id -ExportPath (Join-Path $config.Paths.TermExportPath "$($result.InputUser)_InboxRules_$(Get-Date -Format 'yyyyMMdd-HHmmss').csv")
+    }
+
+    # Cancellations are sent from the mailbox, so do this before it is converted
+    if ($result.CancelMeetings) {
+        Invoke-TerminationStep -StepLabel 'Meeting cancellation' -StepAction {
+            Remove-CalendarEvents -Identity $UserInfo.selectMgUser.Id -CancelOrganizedMeetings -QueryWindowInDays ([int](Get-ConfigValue 'Offboarding.CancelMeetingDays' 365)) -Confirm:$false -ErrorAction Stop
+            Write-StatusMessage -Message "Meetings they organized are being cancelled" -Type OK
+        }
+    }
 
     $mailboxParams = @{
         Mailbox = $userInfo.selectMailbox
@@ -2859,37 +3588,19 @@ try {
         $mailboxParams['GrantAccessTo'] = $GrantUserFullControl
     }
 
-    Set-TerminatedMailbox @mailboxParams
+    Invoke-TerminationStep -StepLabel 'Exchange tasks' -StepAction { Set-TerminatedMailbox @mailboxParams }
 
-    # Get user properties from Graph for conditional logic and final summary
-    Write-StatusMessage -Message "Retrieving user properties from Graph for final processing..." -Type INFO
-    $properties = @(
-        'Id',
-        'Mail',
-        'DisplayName',
-        'GivenName',
-        'Surname',
-        'jobTitle',
-        'Department',
-        'officeLocation',
-        'City'
-    )
+    # Use the details captured before the account was disabled: Department and OfficeLocation are cleared by now
+    $MgUser = $UserInfo.selectMgUser
 
-    $selectQuery = [string]::Join(',', $properties)
-
-    $termUserEmail = $UserInfo.selectMgUser.Mail
-
-    $UserQueryUri = "https://graph.microsoft.com/v1.0/users/$termUserEmail`?`$select=$selectQuery"
-    $termUserResponse = Invoke-RestMethod -Method GET -Uri $UserQueryUri -Headers $script:GraphHeaders
-
-    # Build Hashtable from Response
-    $MgUser = @{}
-    foreach ($prop in $properties) {
-        $MgUser[$prop] = $termUserResponse | Select-Object -ExpandProperty $prop -ErrorAction SilentlyContinue
-    }
+    # Check this before group removal, because groups can assign licenses too
+    Write-StatusMessage -Message "Checking whether the mailbox still needs a license..." -Type INFO
+    $licenseBlockers = @(Get-LicenseRemovalBlocker -UserId $MgUser.Id)
 
     # Step: Remove Full Access to managedservices@compassmsp.com
-    if ($MgUser.Department -in @('Professional Services', 'Deployment')) {
+    # The new user script grants this on OfficeLocation; Department is checked as well for older accounts
+    $managedServicesTeams = @('Professional Services', 'Deployment')
+    if ($MgUser.OfficeLocation -in $managedServicesTeams -or $MgUser.Department -in $managedServicesTeams) {
 
         Write-StatusMessage -Message "Removing full access to the managedservices@compassmsp.com mailbox..." -Type INFO
 
@@ -2899,55 +3610,73 @@ try {
                 User            = $MgUser.mail
                 AccessRights    = 'FullAccess'
                 InheritanceType = 'All'
-                AutoMapping     = $false
+                Confirm         = $false
                 ErrorAction     = 'Stop'
             }
 
             Remove-MailboxPermission @mailboxPermissionParams
+            Write-StatusMessage -Message "Removed full access to the managedservices@compassmsp.com mailbox" -Type OK
         } catch {
-            Write-StatusMessage -Message "Failed to add mailbox permission: $_" -Type ERROR
+            Write-StatusMessage -Message "Failed to remove mailbox permission: $_" -Type ERROR
+            $script:failedSteps.Add('managedservices mailbox access removal')
         }
     }
 
     # Step: Remove Directory Roles
     Write-ProgressStep -StepName 'Directory Roles'
-    Remove-UserFromEntraDirectoryRoles -User $userInfo.selectMgUser
+    Invoke-TerminationStep -StepLabel 'Directory role removal' -StepAction {
+        Remove-UserFromEntraDirectoryRoles -User $userInfo.selectMgUser
+    }
+    Invoke-TerminationStep -StepLabel 'Eligible admin role removal' -StepAction {
+        Remove-UserEligibleRoles -UserId $userInfo.selectMgUser.Id
+    }
+    Invoke-TerminationStep -StepLabel 'App access removal' -StepAction {
+        Remove-UserAppAccess -UserId $userInfo.selectMgUser.Id -ExportPath (Join-Path $config.Paths.TermExportPath "$($result.InputUser)_AppAccess_$(Get-Date -Format 'yyyyMMdd-HHmmss').csv")
+    }
 
     # Step: Remove Groups
     Write-ProgressStep -StepName 'Group Removal'
     $groupExportPath = Join-Path $config.Paths.TermExportPath "$($result.InputUser)_Groups_Id.csv"
-    Remove-UserFromEntraGroups -User $userInfo.selectMgUser -ExportPath $groupExportPath
+    Invoke-TerminationStep -StepLabel 'Entra group removal' -StepAction {
+        Remove-UserFromEntraGroups -User $userInfo.selectMgUser -ExportPath $groupExportPath -KeepLicensedGroups:($licenseBlockers.Count -gt 0)
+    }
 
     Write-ProgressStep -StepName 'Group Ownership'
     $groupOwnerExportPath = Join-Path $config.Paths.TermExportPath "$($result.InputUser)_GroupsOwnership_Id.csv"
-    $ownershipResults = Remove-UserGroupOwnership `
-        -User $userInfo.selectMgUser `
-        -UseFallbackOwner `
-        -FallbackOwnerId $config.Offboarding.FallbackOwnerId `
-        -ExportPath $groupOwnerExportPath
+    $ownershipResults = Invoke-TerminationStep -StepLabel 'Group ownership removal' -StepAction {
+        Remove-UserGroupOwnership `
+            -User $userInfo.selectMgUser `
+            -UseFallbackOwner `
+            -FallbackOwnerId $config.Offboarding.FallbackOwnerId `
+            -ExportPath $groupOwnerExportPath
+    }
 
     # Step: Remove Licenses
     Write-ProgressStep -StepName 'License Removal'
     $licensePath = Join-Path $config.Paths.TermExportPath "$($result.InputUser)_License_Id.csv"
-    Remove-UserLicenses -User $userInfo.selectMgUser -ExportPath $licensePath
+    if ($licenseBlockers.Count -gt 0) {
+        Write-StatusMessage -Message "Licenses were NOT removed, because doing so could lose mailbox data:" -Type ERROR
+        foreach ($licenseBlocker in $licenseBlockers) {
+            Write-StatusMessage -Message "- $licenseBlocker" -Type ERROR
+        }
+        $script:failedSteps.Add('License removal (skipped to protect the mailbox)')
+    } else {
+        Invoke-TerminationStep -StepLabel 'License removal' -StepAction {
+            Remove-UserLicenses -User $userInfo.selectMgUser -ExportPath $licensePath
+        }
+    }
 
     # Step: Connect to Disable Connectwise PSA member
     Write-ProgressStep -StepName 'Disable ConnectWise PSA Member'
-    $psaTokenParameters = @{
-        CompanyId  = $config.ConnectWiseManage.CompanyId
-        PublicKey  = $config.ConnectWiseManage.PublicKey
-        PrivateKey = $config.ConnectWiseManage.PrivateKey
-        ClientId   = $config.ConnectWiseManage.ClientId
-    }
-
-    $psaHeaders = Get-ConnectWiseManageToken @psaTokenParameters
-
     $PSAMemberDisableResults = Disable-ConnectwisePSAMember -Headers $psaHeaders -TermUser $MgUser
 
     if ($PSAMemberDisableResults.Success) {
         Write-StatusMessage -Message "Successfully disabled $($MgUser.DisplayName) in Connectwise Manage." -Type OK
+    } elseif ($PSAMemberDisableResults.Reason -eq 'NotFound') {
+        Write-StatusMessage -Message "$($MgUser.DisplayName) has no active ConnectWise member to disable" -Type INFO
     } else {
         Write-StatusMessage -Message "Failed to disable $($MgUser.DisplayName) in Connectwise Manage: $($PSAMemberDisableResults.Error)" -Type ERROR
+        $script:failedSteps.Add('ConnectWise PSA member disable')
     }
 
     # Step: Send notifications
@@ -2957,6 +3686,7 @@ try {
 
         # Email for Salesforce
         if ($MgUser.department -in @('Sales')) {
+            $salesforceEmailSent = $false
             try {
                 $emailSubject = "Salesforce – Remove User"
                 $emailContent = @"
@@ -2964,6 +3694,7 @@ The following user need to be removed from Salesforce. <p> $($userInfo.selectMgU
 "@
 
                 Send-GraphMailMessage -FromAddress $($config.Email.NotificationFrom) -ToAddress $($config.Email.NotificationForSalesForceRequests) -CcAddress $($config.Email.NotificationCcAddress) -Subject $emailSubject -Content $emailContent
+                $salesforceEmailSent = $true
             } catch {
                 Write-StatusMessage -Message "Failed to send Salesforce notification email: $($_.Exception.Message)" -Type ERROR
             }
@@ -2986,14 +3717,14 @@ $($userInfo.selectMgUser.DisplayName) - $($userInfo.selectMgUser.Mail)
                     identifier = 'CompassMSP'
                 }
                 board              = @{
-                    name = "Telecom Managed Services"
+                    name = Get-ConfigValue 'ConnectWiseManage.TelecomBoard' 'Telecom Managed Services'
                 }
                 status             = @{
                     name = "+New"
                 }
             } | ConvertTo-Json -Depth 10
 
-            $baseUrl = 'https://service.mycompass.cloud/v4_6_release/apis/3.0'
+            $baseUrl = "$(Get-ConfigValue 'ConnectWiseManage.BaseUrl' 'https://service.mycompass.cloud')/v4_6_release/apis/3.0"
 
             $8x8TicketResults = Invoke-RestMethod `
                 -Method Post `
@@ -3020,12 +3751,13 @@ The following user has been terminated. <p> $($userInfo.selectMgUser.DisplayName
 "@
 
             Send-GraphMailMessage -FromAddress $($config.Email.NotificationFrom) -ToAddress $($config.Email.NotificationForVanta) -Subject $emailSubject -Content $emailContent
+            $vantaEmailSent = $true
         } catch {
             Write-StatusMessage -Message "Failed to send Vanta notification email: $($_.Exception.Message)" -Type ERROR
         }
 
     } else {
-        Write-StatusMessage -Message "Test mode is enabled. Skipping Salesforce notification and 8x8 ticket creation." -Type INFO
+        Write-StatusMessage -Message "Skip notifications was ticked. No Salesforce or Vanta email was sent and no 8x8 ticket was created." -Type INFO
     }
 
     # Step : Disconnect from Exchange Online and Graph
@@ -3039,7 +3771,7 @@ The following user has been terminated. <p> $($userInfo.selectMgUser.DisplayName
     if ($SetOneDriveReadOnly -or $GrantUserOneDriveAccess) {
 
         $oneDriveParams = @{
-            TermUser = $userInfo.selectMgUser.Mail
+            TermUser = $userInfo.selectMgUser.UserPrincipalName
         }
 
         if ($SetOneDriveReadOnly) {
@@ -3057,16 +3789,39 @@ The following user has been terminated. <p> $($userInfo.selectMgUser.DisplayName
     # Step: Final Sync and Summary
     Write-ProgressStep -StepName 'Summary'
 
-    Start-Finalize -User $userInfo.selectMgUser `
-        -GrantUserFullControl $GrantUserFullControl `
-        -SetUserMailFWD $SetUserMailFWD `
-        -GrantUserOneDriveAccess $GrantUserOneDriveAccess `
-        -ExportPath $config.Paths.TermExportPath `
-        -FallbackOwnerGroups $ownershipResults.FallbackOwnerGroups `
-        -PSAMemberDisableResults $PSAMemberDisableResults
+    if ($UserInfo.OnPremisesSyncEnabled -eq $true) {
+        if (Get-Command Start-ADSyncSyncCycle -ErrorAction SilentlyContinue) {
+            Invoke-TerminationStep -StepLabel 'AD sync' -StepAction {
+                $null = Start-ADSyncSyncCycle -PolicyType Delta -ErrorAction Stop
+                Write-StatusMessage -Message "AD delta sync started" -Type OK
+            }
+        } else {
+            Write-StatusMessage -Message "Entra Connect is not on this server. AD changes will reach Entra on the next scheduled sync." -Type WARN
+        }
+    }
+
+    $finalizeParams = @{
+        User                    = $userInfo.selectMgUser
+        HasADAccount            = [bool]$UserInfo.selectUserFromAD
+        GrantUserFullControl    = $GrantUserFullControl
+        SetUserMailFWD          = $SetUserMailFWD
+        GrantUserOneDriveAccess = "$($result.InputUserOneDriveAccess)".Trim()  # As entered, so a skipped one is reported
+        SetOneDriveReadOnly     = [bool]$SetOneDriveReadOnly
+        SetAutoReply            = $result.SetOOO
+        ExportPath              = $config.Paths.TermExportPath
+        FallbackOwnerGroups     = $ownershipResults.FallbackOwnerGroups
+        PSAMemberDisableResults = $PSAMemberDisableResults
+        Notifications           = @{ Vanta = $vantaEmailSent; Salesforce = $salesforceEmailSent; Ticket = $8x8TicketResults.id }
+        FirstLogEntry           = $firstLogEntry
+    }
+    Start-Finalize @finalizeParams
 
     # Clear the progress bar
     Write-Progress -Activity "User Termination" -Completed
+
+    if ($script:failedSteps.Count -gt 0) {
+        Exit-Script -Message "Termination of $($result.InputUser) finished, but needs manual follow-up: $($script:failedSteps -join '; ')" -ExitCode GeneralError
+    }
 
     Exit-Script -Message "$($result.InputUser) has been successfully disabled." -ExitCode Success
 } catch {

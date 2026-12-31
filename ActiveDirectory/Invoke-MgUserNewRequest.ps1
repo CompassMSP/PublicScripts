@@ -2,6 +2,12 @@
 #requires -RunAsAdministrator
 #requires -Modules ExchangeOnlineManagement
 
+[CmdletBinding()]
+param (
+    # For development: opens a prompt when the run fails, so the script's variables can be inspected
+    [switch]$DebugPrompt
+)
+
 $script:GraphHeaders = $null
 <#
 TODO: Add Department Group Mapping on line 3102 at $setDepartmentMappings
@@ -29,6 +35,11 @@ TODO: Add Department Group Mapping on line 3102 at $setDepartmentMappings
 
     This will launch the GUI window to collect the required information.
 
+.EXAMPLE
+    .\Invoke-MgUserNewRequest.ps1 -DebugPrompt
+
+    For development: if the run fails, a prompt opens so variables can be inspected. Type 'exit' to end.
+
 .NOTES
     Author: Chris Williams
     Created: 2022-03-02
@@ -37,6 +48,52 @@ TODO: Add Department Group Mapping on line 3102 at $setDepartmentMappings
     ------------------------------------------------------------------------------
     Version    Date         Changes
     -------    ----------  -------------------------------------------------------
+    4.6.3      2026-12-30   Feature Updates:
+                            - Added an option to not create a ConnectWise user
+                            - Live runs show the same details as Preview before asking for confirmation
+                            - Shorter final summary in the same layout, listing every problem from the run
+                            - Reordered the Person fields on the form
+                            - Renamed Test Mode to Skip notifications, moved it under Extras and removed its debug prompt
+                            - Added the -DebugPrompt switch, which opens that prompt when a run fails
+                            - Fixed the license usage location dropdown being ignored
+                            - Fixed the required Exclaimer group name and removed the KnowBe4 group, which no longer exists
+
+    4.6.2      2026-12-30   Feature Updates:
+                            - Simplified the form: fewer fields shown at once, groups and rarely used settings in fold-outs
+
+    4.6.1      2026-12-30   Feature Updates:
+                            - Preview is laid out in sections, with groups in two columns
+                            - Preview shows Sapience as on when a copied group turns it on
+                            - Required groups that do not exist are reported before anything is created
+
+    4.6.0      2026-12-30   Feature Updates:
+                            - Rebuilt the request form as one scrolling page with numbered sections
+                            - The matched manager and user to copy are shown under their fields
+                            - Groups to copy are ticked on the form; groups that can hold admin roles start unticked
+                            - Added a review line that shows what will be created and what is still missing
+                            - A disabled, unknown or duplicate user to copy must now be fixed on the form
+
+    4.5.0      2026-12-30   Feature Updates:
+                            - Added a choice of password or Temporary Access Pass for the first sign-in
+                            - Added Preview, which lists the planned changes and stops before making any
+                            - Added permission and ConnectWise checks before anything is created
+                            - Added a run log (passwords removed) and an optional ConnectWise ticket note
+                            - An interrupted run can be continued on the same computer
+                            - Group review now happens before creation; fixed waits replaced with readiness checks
+                            - PSA members get their own random password
+                            - Secrets can come from SecretManagement; domain, boards and groups can be set in config.json
+
+    4.4.6      2026-12-30   Bug Fixes:
+                            - Fixed Test Mode continuing after a cancelled or failed prompt; Exit-Script now always stops
+                            - Fixed Cancel and X on the request form being treated as a submission
+                            - Duplicate email check now stops the script if it fails, instead of reporting a pass
+                            - Hire date is now required when copying from a user (needed for the PSA member)
+                            - Template attributes and manager are only copied when an attribute copy option is selected
+                            - Fixed group copy failing with a single group or a display name; added a group review step
+                            - ConnectWise activation now checks the sender and link domain
+                            - Names with accents, apostrophes, hyphens or more than two parts are now accepted
+                            - Failed emails are no longer logged as sent; failed PSA lookups are no longer "not found"
+
     4.4.5      2026-05-27   Bug Fixes:
                             - Fixed issue where Send-GraphMailMessage failed with a Graph API schema error when sending to a single recipient
                                 PowerShell was unwrapping the one-element array from the normalizeAddresses scriptblock, causing toRecipients to serialize as an object instead of an array in the JSON payload.
@@ -247,6 +304,15 @@ function Set-ConsoleProperties {
 Set-ConsoleProperties -QuickEditMode Disable -InsertMode Disable
 
 $script:TestMode = $false  # Default to false
+$script:PreviewMode = $false
+$script:ChangesStarted = $false
+$script:TicketNumber = $null
+$script:PsaHeaders = $null
+$script:RunSubject = $null
+$script:RunRecordSaved = $false
+$script:RunLog = [System.Collections.Generic.List[string]]::new()
+$script:RunSecrets = [System.Collections.Generic.List[string]]::new()  # Values removed from the saved log
+$script:RunFolder = 'C:\ProgramData\CompassScripts\Logs'
 
 $ErrorActionPreference = 'Stop'
 # Only show verbose output if -Verbose is specified
@@ -310,39 +376,30 @@ function Exit-Script {
             'GeneralError'    = 'ERROR'
         }
 
-        # Only disconnect if not in test mode
-        if (-not $script:TestMode) {
-            Write-StatusMessage -Message "Disconnecting from services..." -Type INFO
-            try {
-                # Disconnect
-                $script:GraphHeaders = $null
-                Disconnect-ExchangeOnline -Confirm:$false
-            } catch {
-                Write-StatusMessage -Message "Failed to disconnect services during exit" -Type ERROR
-            }
-        }
-
         # Log the exit message
         Write-StatusMessage -Message $Message -Type $messageTypes[$ExitCode]
+        Save-RunRecord -Outcome $ExitCode
 
-        # In test mode, don't actually exit
-        if ($script:TestMode) {
-            Write-StatusMessage -Message "Test Mode: Script would exit here with code $($exitCodes[$ExitCode]) ($ExitCode)" -Type WARN
-            if ($exitCodes[$ExitCode] -ne 0) {
-                Write-StatusMessage -Message "Entering nested prompt — all script variables are accessible. Type 'exit' to resume." -Type WARN
-                $host.EnterNestedPrompt()
-            }
-            return
+        # Started with -DebugPrompt: allow inspection of a failed run while still connected
+        if ($script:DebugPrompt -and $ExitCode -notin @('Success', 'Cancelled')) {
+            Write-Host "`nDebug prompt: the script's variables and connections are available. Type 'exit' to end the script." -ForegroundColor Yellow
+            $host.EnterNestedPrompt()
         }
 
-        # Return the appropriate exit code
+        Write-StatusMessage -Message "Disconnecting from services..." -Type INFO
+        try {
+            $script:GraphHeaders = $null
+            Disconnect-ExchangeOnline -Confirm:$false
+        } catch {
+            Write-StatusMessage -Message "Failed to disconnect services during exit" -Type ERROR
+        }
+
+        # Always stop here: callers rely on Exit-Script never returning
         exit $exitCodes[$ExitCode]
     } catch {
         # Catch-all for any unexpected errors during exit
         Write-StatusMessage -Message "Critical error during script exit" -Type ERROR
-        if (-not $script:TestMode) {
-            exit 99
-        }
+        exit 99
     }
 }
 
@@ -654,7 +711,7 @@ function Send-GraphMailMessage {
 
         # If in test mode, override the ToAddress
         if ($script:TestMode) {
-            Write-StatusMessage -Message "TEST MODE: Redirecting email to $script:TestEmailAddress" -Type WARN
+            Write-StatusMessage -Message "Notifications are skipped: redirecting email to $script:TestEmailAddress" -Type WARN
             $ToAddress = $script:TestEmailAddress
             $CcAddress = @() # Clear CC in test mode
         }
@@ -730,7 +787,8 @@ function Send-GraphMailMessage {
         Invoke-RestMethod -Method POST -Uri $graphUri -Headers $script:GraphHeaders -Body $jsonBody -ContentType "application/json" | Out-Null
         Write-StatusMessage -Message "Email notification sent successfully" -Type OK
     } catch {
-        Write-StatusMessage -Message "Failed to send email notification: $_" -Type ERROR
+        # Let the caller report it, so a failed email is never logged as sent
+        throw "Failed to send email notification: $($_.Exception.Message)"
     }
 }
 
@@ -790,10 +848,328 @@ function Write-StatusMessage {
             $statusPadded = $config[$Type].Status.PadRight(7)
             Write-Host "[$timestamp] [$statusPadded] $Message" -ForegroundColor $config[$Type].Color
         }
+        $script:RunLog.Add("[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] [$Type] $Message")
     } catch {
         Write-Host "Failed to write status message: $_" -ForegroundColor Red
     }
 }
+
+#region Run Helpers
+
+function Initialize-RunFolder {
+    # Logs name staff, so only administrators and SYSTEM can read them
+    if (-not (Test-Path $script:RunFolder)) {
+        $null = New-Item -Path $script:RunFolder -ItemType Directory -Force
+        $null = icacls $script:RunFolder /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F'
+        if ($LASTEXITCODE -ne 0) { Write-StatusMessage -Message "Could not restrict access to $script:RunFolder" -Type WARN }
+    }
+}
+
+function Save-RunRecord {
+    <#
+        .SYNOPSIS
+            Saves the run log with secrets removed, and adds a note to the ConnectWise ticket if one was given.
+    #>
+    param ([string]$Outcome)
+
+    if ($script:RunRecordSaved -or -not $script:RunSubject) { return }
+    $script:RunRecordSaved = $true
+
+    try {
+        $logText = $script:RunLog -join "`r`n"
+        foreach ($secret in $script:RunSecrets) {
+            if ($secret) { $logText = $logText.Replace($secret, '[removed]') }
+        }
+        $runType = if ($script:PreviewMode) { 'Preview' } else { 'New user' }
+        $header = "$runType | $script:RunSubject | Outcome: $Outcome | Run by: $env:USERDOMAIN\$env:USERNAME on $env:COMPUTERNAME | Script v$script:Version"
+
+        Initialize-RunFolder
+        $safeSubject = $script:RunSubject -replace '[^\w@.\-]', '_'
+        $logPath = Join-Path $script:RunFolder "NewUser_${safeSubject}_$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
+        Set-Content -Path $logPath -Value "$header`r`n`r`n$logText" -Encoding utf8
+        Write-Host "  Run log saved to $logPath" -ForegroundColor Gray
+
+        if ($script:TicketNumber -and $script:PsaHeaders -and $script:ChangesStarted -and -not $script:TestMode) {
+            $problems = @($logText -split "`r`n" | Where-Object { $_ -match '^\[[^\]]+\] \[(WARN|ERROR)\]' } | Select-Object -First 40)
+            $noteText = "$header`nLog: $logPath on $env:COMPUTERNAME`n`nWarnings and errors:`n$(if ($problems) { $problems -join "`n" } else { 'None' })"
+            $note = Invoke-ConnectWiseManageAPI -Method 'POST' -Headers $script:PsaHeaders -Endpoint "service/tickets/$script:TicketNumber/notes" -Body @{ text = $noteText; internalAnalysisFlag = $true }
+            if ($note.Success) {
+                Write-Host "  Note added to ConnectWise ticket $script:TicketNumber" -ForegroundColor Gray
+            } else {
+                Write-Host "  Could not add a note to ConnectWise ticket $($script:TicketNumber): $($note.Error)" -ForegroundColor Yellow
+            }
+        }
+    } catch {
+        Write-Host "  Could not save the run record: $_" -ForegroundColor Yellow
+    }
+}
+
+function Get-ConfigValue {
+    # Reads an optional config.json value such as 'Company.Domain'
+    param ([string]$Path, $Default)
+
+    $value = $script:config
+    foreach ($part in $Path.Split('.')) {
+        if ($null -eq $value) { break }
+        $value = $value.$part
+    }
+    if ($null -eq $value -or "$value" -eq '') { return $Default }
+    return $value
+}
+
+function Get-ConfigSecret {
+    # Uses SecretManagement when the secret exists there, otherwise the config.json value
+    param ([string]$Name, [string]$Fallback)
+
+    if (Get-Command Get-Secret -ErrorAction SilentlyContinue) {
+        try {
+            $secret = Get-Secret -Name $Name -AsPlainText -ErrorAction Stop
+            if ($secret) { return $secret }
+        } catch {
+            Write-Verbose "Secret '$Name' is not in SecretManagement. Using config.json."
+        }
+    }
+    return $Fallback
+}
+
+function New-RandomSecret {
+    # 15 random bytes (120 bits) plus a suffix that satisfies complexity rules
+    $bytes = [System.Security.Cryptography.RandomNumberGenerator]::GetBytes(15)
+    return [Convert]::ToBase64String($bytes).Replace('+', 'x').Replace('/', 'y') + 'aA1!'
+}
+
+function Invoke-GraphWithRetry {
+    <#
+        .SYNOPSIS
+            Calls Graph, retrying when throttled or, with -RetryNotFound, while a new object replicates.
+    #>
+    param (
+        [string]$Method = 'GET',
+        [Parameter(Mandatory)][string]$Uri,
+        [object]$Body,
+        [int]$MaxAttempts = 6,
+        [switch]$RetryNotFound
+    )
+
+    for ($attempt = 1; $true; $attempt++) {
+        try {
+            $request = @{ Method = $Method; Uri = $Uri; Headers = $script:GraphHeaders; ErrorAction = 'Stop' }
+            if ($null -ne $Body) {
+                $request.Body = $Body | ConvertTo-Json -Depth 10
+                $request.ContentType = 'application/json; charset=utf-8'
+            }
+            return Invoke-RestMethod @request
+        } catch {
+            $status = [int]$_.Exception.Response.StatusCode
+            $canRetry = $status -in @(429, 502, 503, 504) -or ($RetryNotFound -and $status -eq 404)
+            if (-not $canRetry -or $attempt -ge $MaxAttempts) { throw }
+
+            $delay = [Math]::Min(30, [Math]::Pow(2, $attempt))
+            $retryAfter = $_.Exception.Response.Headers.RetryAfter.Delta.TotalSeconds
+            if ($retryAfter) { $delay = [Math]::Min(120, [Math]::Ceiling($retryAfter)) }
+            Start-Sleep -Seconds $delay
+        }
+    }
+}
+
+function Get-GraphTokenRoles {
+    # Application permissions granted to the current Graph token
+    try {
+        $payload = ("$($script:GraphHeaders.Authorization)" -replace '^Bearer\s+').Split('.')[1].Replace('-', '+').Replace('_', '/')
+        $payload = $payload.PadRight($payload.Length + (4 - $payload.Length % 4) % 4, '=')
+        return @(([System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($payload)) | ConvertFrom-Json).roles)
+    } catch {
+        return @()
+    }
+}
+
+function Test-RunReadiness {
+    <#
+        .SYNOPSIS
+            Checks Graph permissions and ConnectWise access before anything is changed. Returns the problems found.
+    #>
+    param ([hashtable]$Permissions)
+
+    $granted = @(Get-GraphTokenRoles)
+    if ($granted.Count -eq 0) {
+        "Graph permissions could not be read from the token"
+    } else {
+        foreach ($task in $Permissions.Keys) {
+            if (-not ($Permissions[$task] | Where-Object { $_ -in $granted })) {
+                "Graph app may lack permission to $task (needs one of: $($Permissions[$task] -join ', '))"
+            }
+        }
+    }
+
+    $psaCheck = Invoke-ConnectWiseManageAPI -Method 'GET' -Headers $script:PsaHeaders -Endpoint 'system/info' -NoPagination
+    if (-not $psaCheck.Success) { "ConnectWise could not be reached: $($psaCheck.Error)" }
+}
+
+function Format-PlanColumns {
+    # Lists names in two columns, read top to bottom. Long names and warnings get a line of their own.
+    param ([string[]]$Items, [int]$Width = 40)
+
+    $short = @($Items | Where-Object { $_ -and $_.Length -lt $Width -and $_ -notlike '!*' })
+    $rows = [Math]::Ceiling($short.Count / 2)
+    for ($i = 0; $i -lt $rows; $i++) {
+        $right = if ($i + $rows -lt $short.Count) { $short[$i + $rows] }
+        "$($short[$i].PadRight($Width))$right".TrimEnd()
+    }
+    $Items | Where-Object { $_ -and ($_.Length -ge $Width -or $_ -like '!*') }
+}
+
+function Show-Plan {
+    # Prints the preview in sections and adds it to the run log. Lines that start with ! are shown in yellow.
+    param ([string]$Title, [System.Collections.IDictionary]$Sections)
+
+    Write-Host "`n$Title`n$('=' * 78)" -ForegroundColor Cyan
+    $logText = @($Title)
+    foreach ($name in $Sections.Keys) {
+        Write-Host "`n$name" -ForegroundColor Cyan
+        $logText += '', $name
+        foreach ($line in $Sections[$name]) {
+            Write-Host "  $line" -ForegroundColor $(if ("$line" -like '!*') { 'Yellow' } else { 'White' })
+            $logText += "  $line"
+        }
+    }
+    $script:RunLog.Add("[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] [SUMMARY] $($logText -join "`r`n")")
+}
+
+function Get-MissingGroups {
+    # Returns the names or addresses that do not match any group in the directory
+    param ([string[]]$Groups)
+
+    foreach ($group in $Groups) {
+        $field = if ($group -match '^[\w\.\-]+@[\w\.\-]+\.\w+$') { 'mail' } else { 'displayName' }
+        $found = Invoke-GraphWithRetry -Uri "https://graph.microsoft.com/v1.0/groups?`$filter=$field eq '$(ConvertTo-ODataValue $group)'&`$select=id"
+        if (@($found.value).Count -eq 0) { $group }
+    }
+}
+
+function Get-PersonSummary {
+    # Short description of a matched person, used by the form to catch the wrong person early
+    param ([string]$Identity)
+
+    $value = ConvertTo-ODataValue $Identity.Trim()
+    $people = @((Invoke-RestMethod -Method GET -Uri "https://graph.microsoft.com/v1.0/users?`$filter=displayName eq '$value' or userPrincipalName eq '$value'&`$select=displayName,jobTitle,userPrincipalName,accountEnabled" -Headers $script:GraphHeaders -ErrorAction Stop).value)
+    if ($people.Count -eq 0) { return @{ Found = $false; Text = "No match for '$Identity'" } }
+    if ($people.Count -gt 1) { return @{ Found = $false; Text = "More than one person matches '$Identity'. Use their email address." } }
+
+    $title = if ($people[0].jobTitle) { $people[0].jobTitle } else { 'no job title' }
+    $disabled = if ($people[0].accountEnabled) { '' } else { ' - ACCOUNT DISABLED' }
+    return @{ Found = [bool]$people[0].accountEnabled; Upn = $people[0].userPrincipalName; Text = "$($people[0].displayName), $title ($($people[0].userPrincipalName))$disabled" }
+}
+
+function Get-PendingUserPath {
+    param ([string]$UserId)
+    return Join-Path $script:RunFolder "pending_$($UserId -replace '[^\w\-]').json"
+}
+
+function Get-AccessPassStart {
+    # Start of the hire date in the user's time zone, as UTC. $null means the pass can start now.
+    param ([datetime]$HireDate, [string]$TimeZoneId, [int]$StartHour = 8)
+
+    if ($TimeZoneId -like 'US Mountain Standard Time*') { $TimeZoneId = 'US Mountain Standard Time' }
+    $zone = if ($TimeZoneId) { [TimeZoneInfo]::FindSystemTimeZoneById($TimeZoneId) } else { [TimeZoneInfo]::Local }
+    $localStart = [datetime]::SpecifyKind($HireDate.Date.AddHours($StartHour), [DateTimeKind]::Unspecified)
+    $utcStart = [TimeZoneInfo]::ConvertTimeToUtc($localStart, $zone)
+    if ($utcStart -le [datetime]::UtcNow.AddMinutes(5)) { return $null }
+    return $utcStart
+}
+
+function New-UserAccessPass {
+    <#
+        .SYNOPSIS
+            Creates a Temporary Access Pass that starts on the hire date.
+        .NOTES
+            The pass must be enabled for the user in the Entra authentication methods policy, and the
+            lifetime must fit within that policy's maximum.
+    #>
+    param (
+        [Parameter(Mandatory)][string]$UserId,
+        [Parameter(Mandatory)][datetime]$HireDate,
+        [string]$TimeZoneId
+    )
+
+    try {
+        $lifetime = [int](Get-ConfigValue 'AccessPass.LifetimeMinutes' 480)
+        $startUtc = Get-AccessPassStart -HireDate $HireDate -TimeZoneId $TimeZoneId -StartHour ([int](Get-ConfigValue 'AccessPass.StartHour' 8))
+        $body = @{ lifetimeInMinutes = $lifetime; isUsableOnce = $false }
+        if ($startUtc) { $body.startDateTime = $startUtc.ToString('yyyy-MM-ddTHH:mm:ssZ') }
+
+        $accessPass = Invoke-GraphWithRetry -Method POST -Uri "https://graph.microsoft.com/v1.0/users/$UserId/authentication/temporaryAccessPassMethods" -Body $body -RetryNotFound
+        if (-not $accessPass.temporaryAccessPass) { throw "Graph did not return a pass" }
+        $script:RunSecrets.Add($accessPass.temporaryAccessPass)
+
+        $validFrom = if ($startUtc) { $startUtc } else { [datetime]::UtcNow }
+        $validText = "$($validFrom.ToString('yyyy-MM-dd HH:mm')) to $($validFrom.AddMinutes($lifetime).ToString('yyyy-MM-dd HH:mm')) UTC"
+        Write-StatusMessage -Message "Temporary Access Pass created, valid $validText" -Type OK
+        return @{ Success = $true; Value = $accessPass.temporaryAccessPass; Valid = $validText }
+    } catch {
+        $detail = if ($_.ErrorDetails.Message) { $_.ErrorDetails.Message } else { $_.Exception.Message }
+        Write-StatusMessage -Message "Failed to create the Temporary Access Pass: $detail" -Type ERROR
+        return @{ Success = $false }
+    }
+}
+
+function Wait-ForNewUser {
+    # Waits until Graph returns the user with the values that were just set, then returns the user
+    param (
+        [Parameter(Mandatory)][string]$UserId,
+        [Parameter(Mandatory)][string[]]$Properties,
+        [hashtable]$Expected = @{},
+        [int]$TimeoutSeconds = 60
+    )
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ($true) {
+        $user = Invoke-GraphWithRetry -Uri "https://graph.microsoft.com/v1.0/users/${UserId}?`$select=$($Properties -join ',')" -RetryNotFound
+        $missing = @($Expected.Keys | Where-Object { $Expected[$_] -and $user.$_ -ne $Expected[$_] })
+        if ($missing.Count -eq 0) { return $user }
+        if ((Get-Date) -ge $deadline) {
+            Write-StatusMessage -Message "These values are not showing on the user yet: $($missing -join ', ')" -Type WARN
+            return $user
+        }
+        Start-Sleep -Seconds 3
+    }
+}
+
+function Set-AllUserLicenses {
+    # Assigns every license in one call. Returns $false if the caller should assign them one at a time.
+    param (
+        [Parameter(Mandatory)][string]$UserId,
+        [Parameter(Mandatory)][object[]]$License
+    )
+
+    $body = @{ addLicenses = @($License | ForEach-Object { @{ skuId = $_.SkuId } }); removeLicenses = @() }
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        try {
+            $null = Invoke-GraphWithRetry -Method POST -Uri "https://graph.microsoft.com/v1.0/users/$UserId/assignLicense" -Body $body -RetryNotFound
+            break
+        } catch {
+            # A new usage location can take a few seconds to register
+            if ($attempt -lt 5 -and "$($_.ErrorDetails.Message)" -match 'usage\s?location') {
+                Start-Sleep -Seconds 5
+                continue
+            }
+            Write-StatusMessage -Message "Could not assign all licenses together, trying one at a time: $($_.Exception.Message)" -Type WARN
+            return $false
+        }
+    }
+
+    $deadline = (Get-Date).AddSeconds(30)
+    do {
+        Start-Sleep -Seconds 2
+        $assigned = (Invoke-GraphWithRetry -Uri "https://graph.microsoft.com/v1.0/users/$UserId/licenseDetails").value.skuId
+        $missing = @($License | Where-Object { $_.SkuId -notin $assigned })
+    } while ($missing.Count -gt 0 -and (Get-Date) -lt $deadline)
+
+    if ($missing.Count -gt 0) { return $false }
+    Write-StatusMessage -Message "Assigned licenses: $($License.DisplayName -join ', ')" -Type OK
+    return $true
+}
+
+#endregion Run Helpers
 
 
 #region Custom Functions
@@ -1236,12 +1612,25 @@ function Get-NewUserRequest {
     Add-Type -AssemblyName WindowsBase
     Add-Type -AssemblyName System.Windows.Forms
 
+    # Build one labelled field, and a row of two fields, so the page layout below stays readable
+    function New-FormField {
+        param ([string]$Label, [string]$Control, [switch]$Required)
+        $mark = if ($Required) { '<Run Text=" *" Foreground="#E5484D"/>' }
+        return "<StackPanel><TextBlock Margin=`"0,0,0,4`"><Run Text=`"$Label`"/>$mark</TextBlock>$Control</StackPanel>"
+    }
+
+    function New-FormRow {
+        param ([string]$Left, [string]$Right)
+        $columns = '<Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="20"/><ColumnDefinition/></Grid.ColumnDefinitions>'
+        return "<Grid Margin=`"0,0,0,14`">$columns$Left$($Right -replace '^<StackPanel>', '<StackPanel Grid.Column="2">')</Grid>"
+    }
+
     #region XAML Design
     [xml]$XAML = @"
 <Window
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    Title="User Creation Form" Height="800" Width="820"
+    Title="New User" Height="1050" Width="880" MinWidth="760" MinHeight="500"
     WindowStartupLocation="CenterScreen">
 
     <Window.Resources>
@@ -1249,10 +1638,23 @@ function Get-NewUserRequest {
             <ResourceDictionary.MergedDictionaries>
                 <ResourceDictionary Source="pack://application:,,,/PresentationFramework.Fluent;component/Themes/Fluent.xaml" />
             </ResourceDictionary.MergedDictionaries>
+            <Style x:Key="Section" TargetType="Border">
+                <Setter Property="Margin" Value="0,0,0,12"/>
+            </Style>
+            <Style x:Key="SectionTitle" TargetType="TextBlock">
+                <Setter Property="FontSize" Value="16"/>
+                <Setter Property="FontWeight" Value="SemiBold"/>
+                <Setter Property="Margin" Value="0,0,0,12"/>
+            </Style>
+            <Style x:Key="Match" TargetType="TextBlock">
+                <Setter Property="FontSize" Value="12"/>
+                <Setter Property="TextWrapping" Value="Wrap"/>
+                <Setter Property="Margin" Value="0,4,0,0"/>
+            </Style>
         </ResourceDictionary>
     </Window.Resources>
 
-    <Grid Margin="20">
+    <Grid Margin="20,16,20,16">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
@@ -1260,569 +1662,90 @@ function Get-NewUserRequest {
         </Grid.RowDefinitions>
 
         <!-- Header -->
-        <StackPanel Grid.Row="0">
-            <TextBlock Text="User Creation Form" FontSize="24" FontWeight="SemiBold" Margin="0,0,0,20"/>
-            <Border Background="{DynamicResource TextControlBackgroundPointerOver}"
-                    BorderBrush="{DynamicResource TextControlBorderBrush}"
-                    BorderThickness="1"
-                    Padding="10"
-                    Margin="0,0,0,20">
-                <TextBlock TextWrapping="Wrap">
-                    Please fill in the required information for the new user. Fields marked with * are required.
-                </TextBlock>
-            </Border>
-            <WrapPanel Margin="0,0,0,20">
-                <Button x:Name="btnLocalFromHibob" Content="Load from HiBob" Style="{DynamicResource AccentButtonStyle}" Width="120" Height="32" Margin="0,0,10,0"/>
-                <Button x:Name="btnRefreshLicenses" Content="Refresh Licenses" Width="120" Height="32" Margin="0,0,10,0"/>
-                <CheckBox x:Name="cbInstallSapience" Content="Install Sapience" VerticalAlignment="Center" Margin="10,0,0,0"/>
-            </WrapPanel>
-        </StackPanel>
+        <DockPanel Margin="0,0,0,14">
+            <Button x:Name="btnLocalFromHibob" DockPanel.Dock="Right" Content="Paste from HiBob"/>
+            <TextBlock Text="New User" FontSize="24" FontWeight="SemiBold" VerticalAlignment="Center"/>
+        </DockPanel>
 
-        <!-- Main Content -->
-        <TabControl Grid.Row="1" Margin="0,10">
-            <!-- User Information Tab -->
-            <TabItem Header="User Information">
-                <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="0,10" Padding="0,0,20,0">
+        <ScrollViewer x:Name="svPage" Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,0,16,0">
+            <StackPanel>
+                <!-- Person -->
+                <Border Style="{StaticResource Section}">
                     <StackPanel>
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="*"/>
-                            </Grid.ColumnDefinitions>
-
-                            <!-- Left Column -->
-                            <StackPanel Grid.Column="0" Margin="0,0,10,0">
-                                <Label>
-                                    <TextBlock>
-                                        <Run Text="Required License"/>
-                                        <Run Text=" *" Foreground="Red"/>
-                                    </TextBlock>
-                                </Label>
-                                <ComboBox x:Name="cboRequiredLicense" Height="32" Margin="0,0,0,15"/>
-
-                                <Label>
-                                    <TextBlock>
-                                        <Run Text="Display Name"/>
-                                        <Run Text=" *" Foreground="Red"/>
-                                    </TextBlock>
-                                </Label>
-                                <Grid Margin="0,0,0,15">
-                                    <TextBox x:Name="txtDisplayName" Height="32" Padding="8,5,8,5" VerticalContentAlignment="Center"/>
-                                    <TextBlock IsHitTestVisible="False"
-                                             Text="Enter full name (First Last)"
-                                             VerticalAlignment="Center"
-                                             Margin="8,0,0,0"
-                                             Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                        <TextBlock.Style>
-                                            <Style TargetType="{x:Type TextBlock}">
-                                                <Setter Property="Visibility" Value="Collapsed"/>
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding Text, ElementName=txtDisplayName}" Value="">
-                                                        <Setter Property="Visibility" Value="Visible"/>
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </TextBlock.Style>
-                                    </TextBlock>
-                                </Grid>
-
-                                <Label Content="Email Address"/>
-                                <StackPanel Orientation="Horizontal" Margin="0,0,0,15">
-                                    <Grid Width="150">
-                                        <TextBox x:Name="txtSamAccountName" Height="32" Padding="8,5,8,5" VerticalContentAlignment="Center"/>
-                                        <TextBlock IsHitTestVisible="False"
-                                                 Text="Username"
-                                                 VerticalAlignment="Center"
-                                                 Margin="8,0,0,0"
-                                                 Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                            <TextBlock.Style>
-                                                <Style TargetType="{x:Type TextBlock}">
-                                                    <Setter Property="Visibility" Value="Collapsed"/>
-                                                    <Style.Triggers>
-                                                        <DataTrigger Binding="{Binding Text, ElementName=txtSamAccountName}" Value="">
-                                                            <Setter Property="Visibility" Value="Visible"/>
-                                                        </DataTrigger>
-                                                    </Style.Triggers>
-                                                </Style>
-                                            </TextBlock.Style>
-                                    </TextBlock>
-                                    </Grid>
-                                    <TextBlock Text="@" VerticalAlignment="Center" Margin="5,0" Padding="0,5,0,0"/>
-                                    <ComboBox x:Name="cboDomain" Width="150" Height="32" VerticalAlignment="Center"/>
-                                    <Button x:Name="btnRefreshDomains" Content="⟳" Width="32" Height="32" VerticalAlignment="Center" Margin="5,0,0,0"/>
-                                </StackPanel>
-
-                                <Label Content="Mobile Phone"/>
-                                <Grid Margin="0,0,0,15">
-                                    <TextBox x:Name="txtMobilePhone" Height="32" Padding="8,5,8,5" VerticalContentAlignment="Center"/>
-                                    <TextBlock IsHitTestVisible="False"
-                                             Text="Enter mobile phone number"
-                                             VerticalAlignment="Center"
-                                             Margin="8,0,0,0"
-                                             Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                        <TextBlock.Style>
-                                            <Style TargetType="{x:Type TextBlock}">
-                                                <Setter Property="Visibility" Value="Collapsed"/>
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding Text, ElementName=txtMobilePhone}" Value="">
-                                                        <Setter Property="Visibility" Value="Visible"/>
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </TextBlock.Style>
-                                    </TextBlock>
-                                </Grid>
-
-                                <Label Content="Time Zone"/>
-                                <ComboBox x:Name="cboTimeZone" Height="32" Margin="0,0,0,15"/>
-
-                                <Label Content="Employee Hire Date"/>
-                                <DatePicker x:Name="dateEmployeeHireDate" Height="32" Margin="0,0,0,15"/>
+                        <TextBlock Style="{StaticResource SectionTitle}" Text="Person"/>
+                        $(New-FormRow (New-FormField 'First name' '<TextBox x:Name="txtGivenName"/>') (New-FormField 'Last name' '<TextBox x:Name="txtSurname"/>'))
+                        $(New-FormRow (New-FormField 'Display name' '<TextBox x:Name="txtDisplayName"/>' -Required) (New-FormField 'Email (blank = first.last)' '<DockPanel><Button x:Name="btnRefreshDomains" DockPanel.Dock="Right" Content="&#x27F3;" ToolTip="Reload domains" Margin="6,0,0,0"/><ComboBox x:Name="cboDomain" DockPanel.Dock="Right" Width="165"/><TextBlock DockPanel.Dock="Right" Text="@" VerticalAlignment="Center" Margin="6,0"/><TextBox x:Name="txtSamAccountName"/></DockPanel>'))
+                        $(New-FormRow (New-FormField 'Department' '<TextBox x:Name="txtDepartment"/>') (New-FormField 'Sub department (office location)' '<TextBox x:Name="txtOfficeLocation"/>'))
+                        $(New-FormRow (New-FormField 'Job title' '<TextBox x:Name="txtJobTitle"/>') (New-FormField 'Time zone' '<ComboBox x:Name="cboTimeZone"/>'))
+                        $(New-FormRow (New-FormField 'People Ops partner' '<TextBox x:Name="txtPeopleOpsPartner"/>') (New-FormField 'License usage location' '<ComboBox x:Name="cboUsageLocation"/>'))
+                        $(New-FormRow (New-FormField 'Manager (name or email)' '<TextBox x:Name="txtManager"/><TextBlock x:Name="tbManagerMatch" Style="{StaticResource Match}"/>') (New-FormField 'Hire date' '<DatePicker x:Name="dateEmployeeHireDate"/>'))
+                        <Expander Header="More details (company, phone, address)" Margin="0,0,0,14">
+                            <StackPanel Margin="0,12,0,0">
+                                $(New-FormRow (New-FormField 'Company' '<TextBox x:Name="txtCompanyName"/>') (New-FormField 'Employee ID' '<TextBox x:Name="txtEmployeeId"/>'))
+                                $(New-FormRow (New-FormField 'Mobile phone' '<TextBox x:Name="txtMobilePhone"/>') (New-FormField 'Business phone' '<TextBox x:Name="txtBusinessPhone"/>'))
+                                $(New-FormRow (New-FormField 'Street address' '<TextBox x:Name="txtStreetAddress" AcceptsReturn="True" TextWrapping="Wrap"/>') (New-FormField 'City' '<TextBox x:Name="txtCity"/>'))
+                                $(New-FormRow (New-FormField 'State' '<TextBox x:Name="txtState"/>') (New-FormField 'Postal code' '<TextBox x:Name="txtPostalCode"/>'))
+                                $(New-FormRow (New-FormField 'Country' '<TextBox x:Name="txtCountry"/>') (New-FormField 'Fax' '<TextBox x:Name="txtFaxNumber"/>'))
                             </StackPanel>
-
-                            <!-- Right Column -->
-                            <StackPanel Grid.Column="1" Margin="10,0,0,0">
-                                <Label Content="Copy User Operations"/>
-                                <ComboBox x:Name="cboCopyUserOperations" Height="32" Margin="0,0,0,15"/>
-
-                                <Label Content="User To Copy"/>
-                                <Grid Margin="0,0,0,15">
-                                    <TextBox x:Name="txtUserToCopy" Height="32" Padding="8,5,8,5" VerticalContentAlignment="Center"/>
-                                    <TextBlock IsHitTestVisible="False"
-                                             Text="Enter email of user to copy"
-                                             VerticalAlignment="Center"
-                                             Margin="8,0,0,0"
-                                             Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                        <TextBlock.Style>
-                                            <Style TargetType="{x:Type TextBlock}">
-                                                <Setter Property="Visibility" Value="Collapsed"/>
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding Text, ElementName=txtUserToCopy}" Value="">
-                                                        <Setter Property="Visibility" Value="Visible"/>
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </TextBlock.Style>
-                                    </TextBlock>
-                                </Grid>
-
-                                <Label Content="Ancillary Licenses (Multiple Selection)"/>
-                                <ListBox x:Name="lstAncillaryLicenses"
-                                    SelectionMode="Multiple"
-                                        MinHeight="100"
-                                        MaxHeight="270"
-                                        ScrollViewer.VerticalScrollBarVisibility="Auto"
-                                        Margin="0,0,0,15"/>
-
-                            </StackPanel>
-                        </Grid>
+                        </Expander>
                     </StackPanel>
-                </ScrollViewer>
-            </TabItem>
+                </Border>
 
-            <!-- Employee Information Tab -->
-            <TabItem Header="Employee Information">
-                <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="0,10" Padding="0,0,20,0">
+                <!-- Copy from an existing user -->
+                <Border Style="{StaticResource Section}">
                     <StackPanel>
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="*"/>
-                            </Grid.ColumnDefinitions>
-
-                            <!-- Left Column -->
-                            <StackPanel Grid.Column="0" Margin="0,0,10,0">
-                                <Label Content="First Name"/>
-                                <Grid Margin="0,0,0,15">
-                                    <TextBox x:Name="txtGivenName" Height="32" Padding="8,5,8,5" VerticalContentAlignment="Center"/>
-                                    <TextBlock IsHitTestVisible="False"
-                                             Text="Enter first name"
-                                             VerticalAlignment="Center"
-                                             Margin="8,0,0,0"
-                                             Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                        <TextBlock.Style>
-                                            <Style TargetType="{x:Type TextBlock}">
-                                                <Setter Property="Visibility" Value="Collapsed"/>
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding Text, ElementName=txtGivenName}" Value="">
-                                                        <Setter Property="Visibility" Value="Visible"/>
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </TextBlock.Style>
-                                    </TextBlock>
-                                </Grid>
-
-                                <Label Content="Job Title"/>
-                                <Grid Margin="0,0,0,15">
-                                    <TextBox x:Name="txtJobTitle" Height="32" Padding="8,5,8,5" VerticalContentAlignment="Center"/>
-                                    <TextBlock IsHitTestVisible="False"
-                                             Text="Enter job title"
-                                             VerticalAlignment="Center"
-                                             Margin="8,0,0,0"
-                                             Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                        <TextBlock.Style>
-                                            <Style TargetType="{x:Type TextBlock}">
-                                                <Setter Property="Visibility" Value="Collapsed"/>
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding Text, ElementName=txtJobTitle}" Value="">
-                                                        <Setter Property="Visibility" Value="Visible"/>
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </TextBlock.Style>
-                                    </TextBlock>
-                                </Grid>
-
-                                <Label Content="Company Name"/>
-                                <Grid Margin="0,0,0,15">
-                                    <TextBox x:Name="txtCompanyName" Height="32" Padding="8,5,8,5" VerticalContentAlignment="Center"/>
-                                    <TextBlock IsHitTestVisible="False"
-                                             Text="Enter company name"
-                                             VerticalAlignment="Center"
-                                             Margin="8,0,0,0"
-                                             Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                        <TextBlock.Style>
-                                            <Style TargetType="{x:Type TextBlock}">
-                                                <Setter Property="Visibility" Value="Collapsed"/>
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding Text, ElementName=txtCompanyName}" Value="">
-                                                        <Setter Property="Visibility" Value="Visible"/>
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </TextBlock.Style>
-                                    </TextBlock>
-                                </Grid>
-
-                                <Label Content="Business Phone"/>
-                                <Grid Margin="0,0,0,15">
-                                    <TextBox x:Name="txtBusinessPhone" Height="32" Padding="8,5,8,5" VerticalContentAlignment="Center"/>
-                                    <TextBlock IsHitTestVisible="False"
-                                             Text="Enter business phone number"
-                                             VerticalAlignment="Center"
-                                             Margin="8,0,0,0"
-                                             Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                        <TextBlock.Style>
-                                            <Style TargetType="{x:Type TextBlock}">
-                                                <Setter Property="Visibility" Value="Collapsed"/>
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding Text, ElementName=txtBusinessPhone}" Value="">
-                                                        <Setter Property="Visibility" Value="Visible"/>
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </TextBlock.Style>
-                                    </TextBlock>
-                                </Grid>
-
-                                <Label Content="Employee ID"/>
-                                <Grid Margin="0,0,0,15">
-                                    <TextBox x:Name="txtEmployeeId" Height="32" Padding="8,5,8,5" VerticalContentAlignment="Center"/>
-                                    <TextBlock IsHitTestVisible="False"
-                                             Text="Enter employee ID"
-                                             VerticalAlignment="Center"
-                                             Margin="8,0,0,0"
-                                             Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                        <TextBlock.Style>
-                                            <Style TargetType="{x:Type TextBlock}">
-                                                <Setter Property="Visibility" Value="Collapsed"/>
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding Text, ElementName=txtEmployeeId}" Value="">
-                                                        <Setter Property="Visibility" Value="Visible"/>
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </TextBlock.Style>
-                                    </TextBlock>
-                                </Grid>
-
-                                <Label Content="365 Usage Location"/>
-                                <ComboBox x:Name="cboUsageLocation" Height="32" Margin="0,0,0,15"/>
+                        <TextBlock Style="{StaticResource SectionTitle}" Text="Copy from an existing user"/>
+                        $(New-FormRow (New-FormField 'User to copy (name or email)' '<TextBox x:Name="txtUserToCopy"/><TextBlock x:Name="tbTemplateMatch" Style="{StaticResource Match}"/>') (New-FormField 'What to copy' '<ComboBox x:Name="cboCopyUserOperations"/>'))
+                        <Expander x:Name="pnlGroupsArea" Visibility="Collapsed" Margin="0,0,0,14">
+                            <Expander.Header><TextBlock x:Name="tbGroupCount" Text="Groups"/></Expander.Header>
+                            <StackPanel Margin="0,8,0,0">
+                                <WrapPanel Margin="0,0,0,6">
+                                    <Button x:Name="btnAllGroups" Content="Tick all" ToolTip="Groups that can hold admin roles must be ticked one by one." Margin="0,0,8,0"/>
+                                    <Button x:Name="btnNoGroups" Content="Clear all"/>
+                                </WrapPanel>
+                                <ScrollViewer MaxHeight="240" VerticalScrollBarVisibility="Auto">
+                                    <StackPanel x:Name="pnlGroups"/>
+                                </ScrollViewer>
                             </StackPanel>
-
-                            <!-- Right Column -->
-                            <StackPanel Grid.Column="1" Margin="10,0,0,0">
-                                <Label Content="Last Name"/>
-                                <Grid Margin="0,0,0,15">
-                                    <TextBox x:Name="txtSurname" Height="32" Padding="8,5,8,5" VerticalContentAlignment="Center"/>
-                                    <TextBlock IsHitTestVisible="False"
-                                             Text="Enter last name"
-                                             VerticalAlignment="Center"
-                                             Margin="8,0,0,0"
-                                             Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                        <TextBlock.Style>
-                                            <Style TargetType="{x:Type TextBlock}">
-                                                <Setter Property="Visibility" Value="Collapsed"/>
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding Text, ElementName=txtSurname}" Value="">
-                                                        <Setter Property="Visibility" Value="Visible"/>
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </TextBlock.Style>
-                                    </TextBlock>
-                                </Grid>
-
-                                <Label Content="Department"/>
-                                <Grid Margin="0,0,0,15">
-                                    <TextBox x:Name="txtDepartment" Height="32" Padding="8,5,8,5" VerticalContentAlignment="Center"/>
-                                    <TextBlock IsHitTestVisible="False"
-                                             Text="Enter department name"
-                                             VerticalAlignment="Center"
-                                             Margin="8,0,0,0"
-                                             Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                        <TextBlock.Style>
-                                            <Style TargetType="{x:Type TextBlock}">
-                                                <Setter Property="Visibility" Value="Collapsed"/>
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding Text, ElementName=txtDepartment}" Value="">
-                                                        <Setter Property="Visibility" Value="Visible"/>
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </TextBlock.Style>
-                                    </TextBlock>
-                                </Grid>
-
-                                <Label Content="Sub Department (Office Location)"/>
-                                <Grid Margin="0,0,0,15">
-                                    <TextBox x:Name="txtOfficeLocation" Height="32" Padding="8,5,8,5" VerticalContentAlignment="Center"/>
-                                    <TextBlock IsHitTestVisible="False"
-                                             Text="Enter sub department"
-                                             VerticalAlignment="Center"
-                                             Margin="8,0,0,0"
-                                             Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                        <TextBlock.Style>
-                                            <Style TargetType="{x:Type TextBlock}">
-                                                <Setter Property="Visibility" Value="Collapsed"/>
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding Text, ElementName=txtOfficeLocation}" Value="">
-                                                        <Setter Property="Visibility" Value="Visible"/>
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </TextBlock.Style>
-                                    </TextBlock>
-                                </Grid>
-
-                                <Label Content="Fax Number"/>
-                                <Grid Margin="0,0,0,15">
-                                    <TextBox x:Name="txtFaxNumber" Height="32" Padding="8,5,8,5" VerticalContentAlignment="Center"/>
-                                    <TextBlock IsHitTestVisible="False"
-                                             Text="Enter fax number"
-                                             VerticalAlignment="Center"
-                                             Margin="8,0,0,0"
-                                             Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                        <TextBlock.Style>
-                                            <Style TargetType="{x:Type TextBlock}">
-                                                <Setter Property="Visibility" Value="Collapsed"/>
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding Text, ElementName=txtFaxNumber}" Value="">
-                                                        <Setter Property="Visibility" Value="Visible"/>
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </TextBlock.Style>
-                                    </TextBlock>
-                                </Grid>
-
-                                <Label Content="Manager"/>
-                                <Grid Margin="0,0,0,15">
-                                    <TextBox x:Name="txtManager" Height="32" Padding="8,5,8,5" VerticalContentAlignment="Center"/>
-                                    <TextBlock IsHitTestVisible="False"
-                                             Text="Enter manager's email"
-                                             VerticalAlignment="Center"
-                                             Margin="8,0,0,0"
-                                             Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                        <TextBlock.Style>
-                                            <Style TargetType="{x:Type TextBlock}">
-                                                <Setter Property="Visibility" Value="Collapsed"/>
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding Text, ElementName=txtManager}" Value="">
-                                                        <Setter Property="Visibility" Value="Visible"/>
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </TextBlock.Style>
-                                    </TextBlock>
-                                </Grid>
-
-                                <Label Content="People Ops Partner"/>
-                                <Grid Margin="0,0,0,15">
-                                    <TextBox x:Name="txtPeopleOpsPartner" Height="32" Padding="8,5,8,5" VerticalContentAlignment="Center"/>
-                                    <TextBlock IsHitTestVisible="False"
-                                             Text="Enter People Ops Partner name"
-                                             VerticalAlignment="Center"
-                                             Margin="8,0,0,0"
-                                             Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                        <TextBlock.Style>
-                                            <Style TargetType="{x:Type TextBlock}">
-                                                <Setter Property="Visibility" Value="Collapsed"/>
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding Text, ElementName=txtPeopleOpsPartner}" Value="">
-                                                        <Setter Property="Visibility" Value="Visible"/>
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </TextBlock.Style>
-                                    </TextBlock>
-                                </Grid>
-                            </StackPanel>
-                        </Grid>
+                        </Expander>
                     </StackPanel>
-                </ScrollViewer>
-            </TabItem>
+                </Border>
 
-            <!-- Location Information Tab -->
-            <TabItem Header="Location Information">
-                <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="0,10" Padding="0,0,20,0">
+                <!-- License and sign-in -->
+                <Border Style="{StaticResource Section}">
                     <StackPanel>
-                        <Label Content="Street Address"/>
-                        <Grid Margin="0,0,0,15">
-                            <TextBox x:Name="txtStreetAddress" Height="64" Padding="8,5,8,5" TextWrapping="Wrap" AcceptsReturn="True" VerticalContentAlignment="Top"/>
-                            <TextBlock IsHitTestVisible="False"
-                                     Text="Enter street address"
-                                     VerticalAlignment="Top"
-                                     Margin="8,5,0,0"
-                                     Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                <TextBlock.Style>
-                                    <Style TargetType="{x:Type TextBlock}">
-                                        <Setter Property="Visibility" Value="Collapsed"/>
-                                        <Style.Triggers>
-                                            <DataTrigger Binding="{Binding Text, ElementName=txtStreetAddress}" Value="">
-                                                <Setter Property="Visibility" Value="Visible"/>
-                                            </DataTrigger>
-                                        </Style.Triggers>
-                                    </Style>
-                                </TextBlock.Style>
-                            </TextBlock>
-                        </Grid>
-
-                        <Label Content="City"/>
-                        <Grid Margin="0,0,0,15">
-                            <TextBox x:Name="txtCity" Height="32" Padding="8,5,8,5" VerticalContentAlignment="Center"/>
-                            <TextBlock IsHitTestVisible="False"
-                                     Text="Enter city"
-                                     VerticalAlignment="Center"
-                                     Margin="8,0,0,0"
-                                     Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                <TextBlock.Style>
-                                    <Style TargetType="{x:Type TextBlock}">
-                                        <Setter Property="Visibility" Value="Collapsed"/>
-                                        <Style.Triggers>
-                                            <DataTrigger Binding="{Binding Text, ElementName=txtCity}" Value="">
-                                                <Setter Property="Visibility" Value="Visible"/>
-                                            </DataTrigger>
-                                        </Style.Triggers>
-                                    </Style>
-                                </TextBlock.Style>
-                            </TextBlock>
-                        </Grid>
-
-                        <Label Content="State"/>
-                        <Grid Margin="0,0,0,15">
-                            <TextBox x:Name="txtState" Height="32" Padding="8,5,8,5" VerticalContentAlignment="Center"/>
-                            <TextBlock IsHitTestVisible="False"
-                                     Text="Enter state"
-                                     VerticalAlignment="Center"
-                                     Margin="8,0,0,0"
-                                     Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                <TextBlock.Style>
-                                    <Style TargetType="{x:Type TextBlock}">
-                                        <Setter Property="Visibility" Value="Collapsed"/>
-                                        <Style.Triggers>
-                                            <DataTrigger Binding="{Binding Text, ElementName=txtState}" Value="">
-                                                <Setter Property="Visibility" Value="Visible"/>
-                                            </DataTrigger>
-                                        </Style.Triggers>
-                                    </Style>
-                                </TextBlock.Style>
-                            </TextBlock>
-                        </Grid>
-
-                        <Label Content="Postal Code"/>
-                        <Grid Margin="0,0,0,15">
-                            <TextBox x:Name="txtPostalCode" Height="32" Padding="8,5,8,5" VerticalContentAlignment="Center"/>
-                            <TextBlock IsHitTestVisible="False"
-                                     Text="Enter postal code"
-                                     VerticalAlignment="Center"
-                                     Margin="8,0,0,0"
-                                     Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                <TextBlock.Style>
-                                    <Style TargetType="{x:Type TextBlock}">
-                                        <Setter Property="Visibility" Value="Collapsed"/>
-                                        <Style.Triggers>
-                                            <DataTrigger Binding="{Binding Text, ElementName=txtPostalCode}" Value="">
-                                                <Setter Property="Visibility" Value="Visible"/>
-                                            </DataTrigger>
-                                        </Style.Triggers>
-                                    </Style>
-                                </TextBlock.Style>
-                            </TextBlock>
-                        </Grid>
-
-                        <Label Content="Country"/>
-                        <Grid Margin="0,0,0,15">
-                            <TextBox x:Name="txtCountry" Height="32" Padding="8,5,8,5" VerticalContentAlignment="Center"/>
-                            <TextBlock IsHitTestVisible="False"
-                                     Text="Enter country"
-                                     VerticalAlignment="Center"
-                                     Margin="8,0,0,0"
-                                     Foreground="{DynamicResource TextControlPlaceholderForeground}">
-                                <TextBlock.Style>
-                                    <Style TargetType="{x:Type TextBlock}">
-                                        <Setter Property="Visibility" Value="Collapsed"/>
-                                        <Style.Triggers>
-                                            <DataTrigger Binding="{Binding Text, ElementName=txtCountry}" Value="">
-                                                <Setter Property="Visibility" Value="Visible"/>
-                                            </DataTrigger>
-                                        </Style.Triggers>
-                                    </Style>
-                                </TextBlock.Style>
-                            </TextBlock>
-                        </Grid>
+                        <TextBlock Style="{StaticResource SectionTitle}" Text="License and sign-in"/>
+                        $(New-FormRow (New-FormField 'Main license' '<DockPanel><Button x:Name="btnRefreshLicenses" DockPanel.Dock="Right" Content="&#x27F3;" ToolTip="Reload licenses" Margin="6,0,0,0"/><ComboBox x:Name="cboRequiredLicense"/></DockPanel>' -Required) (New-FormField 'First sign-in' '<RadioButton x:Name="rbPassword" GroupName="Credential" IsChecked="True" Content="Password"/><RadioButton x:Name="rbAccessPass" GroupName="Credential" Content="Temporary Access Pass" ToolTip="Starts on the hire date."/>'))
+                        <Expander x:Name="expLicenses" Header="Extra licenses" Margin="0,0,0,8">
+                            <ListBox x:Name="lstAncillaryLicenses" SelectionMode="Multiple" MaxHeight="200" Margin="0,8,0,0"/>
+                        </Expander>
+                        <Expander x:Name="expOptions" Header="More options" Margin="0,0,0,8">
+                            <StackPanel Margin="0,12,0,0">
+                                $(New-FormRow (New-FormField 'Post result to ConnectWise ticket # (optional)' '<TextBox x:Name="txtTicketNumber" ToolTip="Adds an internal note with the result to this existing ticket. Nothing else on the ticket changes."/>') (New-FormField 'Extras' '<CheckBox x:Name="cbInstallSapience" Content="Install Sapience"/><CheckBox x:Name="cbDisableSending8x8ProvisioningTicket" Content="Do not send the 8x8 ticket"/><CheckBox x:Name="cbSkipPsaMember" Content="Do not create a ConnectWise user" ToolTip="Also skips the ConnectWise activation. Tickets are still created."/><CheckBox x:Name="cbTestMode" Content="Skip notifications" ToolTip="Sends no emails to the manager or Salesforce, and creates no 8x8 or Sapience ticket or ticket note. The account is still created for real."/>'))
+                                <WrapPanel Margin="0,8,0,0">
+                                    <Button x:Name="btnLoadJson" Content="Load JSON" Margin="0,0,8,0"/>
+                                    <Button x:Name="btnSaveJson" Content="Save JSON"/>
+                                </WrapPanel>
+                            </StackPanel>
+                        </Expander>
                     </StackPanel>
-                </ScrollViewer>
-            </TabItem>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
 
-            <!-- Dev Tools Tab -->
-            <TabItem Header="Dev Tools">
-                <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="0,10" Padding="0,0,20,0">
-                    <StackPanel Margin="10">
-                        <TextBlock Text="Developer Tools" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,15"/>
-                        <WrapPanel Margin="0,0,0,20">
-                            <Button x:Name="btnLoadJson" Content="Load JSON" Width="120" Height="32" Margin="0,0,10,0"/>
-                            <Button x:Name="btnSaveJson" Content="Save JSON" Width="120" Height="32" Margin="0,0,10,0"/>
-                        </WrapPanel>
-                        <CheckBox x:Name="cbTestMode" Content="Test Mode" VerticalAlignment="Center" Margin="0,0,0,10"/>
-                        <CheckBox x:Name="cbDisableSending8x8ProvisioningTicket" Content="Disable Sending 8x8 Provisioning Ticket" VerticalAlignment="Center" Margin="0,0,0,10"/>
-                    </StackPanel>
-                </ScrollViewer>
-            </TabItem>
-        </TabControl>
-
-        <!-- Footer -->
-        <Border Grid.Row="2"
-                BorderBrush="{DynamicResource TextControlBorderBrush}"
-                BorderThickness="0,1,0,0"
-                Background="{DynamicResource TextControlBackgroundPointerOver}"
-                Padding="20">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
-
-                <TextBlock x:Name="tbStatus" Grid.Column="1" VerticalAlignment="Center" Margin="20,0"/>
-                <StackPanel Grid.Column="2" Orientation="Horizontal">
-                    <Button x:Name="btnSubmit" Content="Submit" Style="{DynamicResource AccentButtonStyle}" Padding="20,5" Height="32" Margin="0,0,10,0"/>
-                    <Button x:Name="btnReset" Content="Reset" Padding="20,5" Height="32" Margin="0,0,10,0"/>
-                    <Button x:Name="btnCancel" Content="Cancel" Padding="20,5" Height="32"/>
-        </StackPanel>
-            </Grid>
-        </Border>
+        <!-- What is missing, and the buttons -->
+        <DockPanel Grid.Row="2" Margin="0,12,0,0">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                <Button x:Name="btnReset" Content="Reset" Margin="0,0,8,0"/>
+                <Button x:Name="btnCancel" Content="Cancel" Margin="0,0,8,0"/>
+                <Button x:Name="btnPreview" Content="Preview only" ToolTip="Lists what would be done, without changing anything." Margin="0,0,8,0"/>
+                <Button x:Name="btnSubmit" Content="Create user" Style="{DynamicResource AccentButtonStyle}"/>
+            </StackPanel>
+            <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
+                <TextBlock x:Name="tbMissing" TextWrapping="Wrap" Opacity="0.75"/>
+                <TextBlock x:Name="tbStatus" TextWrapping="Wrap"/>
+            </StackPanel>
+        </DockPanel>
     </Grid>
 </Window>
 "@
@@ -1839,6 +1762,97 @@ function Get-NewUserRequest {
     $XAML.SelectNodes("//*[@x:Name]", $nsManager) | ForEach-Object {
         $Name = $_.Name
         $Variable = New-Variable -Name $Name -Value $Window.FindName($Name) -Force
+    }
+
+    # Remembers which user to copy was looked up, so a changed name can never keep the old groups
+    $formState = @{ CheckedFor = $null; Template = $null; GroupsFor = $null; MouseDown = $false; GroupsAtMouseDown = $null }
+
+    function Update-PersonMatch {
+        # Shows who the typed name or email matches, and returns the match
+        param ($TextBox, $Label)
+
+        if ([string]::IsNullOrWhiteSpace($TextBox.Text)) { $Label.Text = ''; return }
+        try {
+            $person = Get-PersonSummary -Identity $TextBox.Text
+        } catch {
+            $person = @{ Found = $false; LookupFailed = $true; Text = "Could not look up '$($TextBox.Text)'. Try again." }
+        }
+        $Label.Text = $person.Text
+        $Label.Foreground = if ($person.Found) { '#2EA043' } else { '#E5484D' }
+        return $person
+    }
+
+    function Update-TemplateMatch {
+        # Looks up the user to copy and lists their groups. Returns the problem, or nothing if all is well.
+        $copiesGroups = "$($cboCopyUserOperations.SelectedItem)" -like '*Groups*'
+        $userToCopy = $txtUserToCopy.Text.Trim()
+        $pnlGroupsArea.Visibility = if ($copiesGroups -and $userToCopy) { 'Visible' } else { 'Collapsed' }
+        if (-not $userToCopy) { return }
+
+        if ($formState.CheckedFor -ne $userToCopy) {
+            $formState.Template = Update-PersonMatch -TextBox $txtUserToCopy -Label $tbTemplateMatch
+            $formState.CheckedFor = if ($formState.Template.LookupFailed) { $null } else { $userToCopy }
+        }
+        if (-not $formState.Template.Found) {
+            $tbGroupCount.Text = 'No groups to show'
+            return "User to copy: $($formState.Template.Text)"
+        }
+        if (-not $copiesGroups -or $formState.GroupsFor -eq $userToCopy) { return }
+
+        try {
+            [System.Windows.Input.Mouse]::OverrideCursor = [System.Windows.Input.Cursors]::Wait
+            $groups = @(Get-CopyUserGroups -userToCopy $formState.Template.Upn | Where-Object { $_ } | Sort-Object displayName)
+        } catch {
+            $tbGroupCount.Text = 'The groups could not be read'
+            return "The groups of the user to copy could not be read. Try again, or choose not to copy groups."
+        } finally {
+            [System.Windows.Input.Mouse]::OverrideCursor = $null
+        }
+
+        $pnlGroups.Children.Clear()
+        foreach ($group in $groups) {
+            $text = [System.Windows.Controls.TextBlock]::new()  # Keeps underscores, which a plain label would hide
+            $text.Text = $group.displayName
+            $text.ToolTip = $group.groupType
+            if ($group.isAssignableToRole) {
+                $text.Text += '  (can hold admin roles)'
+                $text.Foreground = '#E5484D'
+            }
+            $box = [System.Windows.Controls.CheckBox]::new()
+            $box.Content = $text
+            $box.Tag = $group
+            $box.IsChecked = -not $group.isAssignableToRole
+            $box.Add_Click({ Update-FormHints })
+            [void]$pnlGroups.Children.Add($box)
+        }
+        $formState.GroupsFor = $userToCopy
+    }
+
+    function Get-SelectedGroups {
+        foreach ($box in $pnlGroups.Children) { if ($box.IsChecked) { $box.Tag } }
+    }
+
+    function Update-FormHints {
+        # Shows what is still missing, and what is switched on inside the closed fold-outs
+        if ($formState.GroupsFor) { $tbGroupCount.Text = "$(@(Get-SelectedGroups).Count) of $($pnlGroups.Children.Count) groups will be copied" }
+
+        $licenseCount = $lstAncillaryLicenses.SelectedItems.Count
+        $expLicenses.Header = if ($licenseCount) { "Extra licenses: $licenseCount selected" } else { 'Extra licenses' }
+        $options = @(
+            if ($txtTicketNumber.Text.Trim()) { "ticket $($txtTicketNumber.Text.Trim())" }
+            if ($cbInstallSapience.IsChecked) { 'Sapience' }
+            if ($cbDisableSending8x8ProvisioningTicket.IsChecked) { 'no 8x8 ticket' }
+            if ($cbSkipPsaMember.IsChecked) { 'no ConnectWise user' }
+            if ($cbTestMode.IsChecked) { 'skip notifications' }
+        )
+        $expOptions.Header = if ($options) { "More options: $($options -join ', ')" } else { 'More options' }
+
+        $missing = @(
+            if ($txtDisplayName.Text -notmatch $displayNamePattern) { 'full display name' }
+            if (-not $cboRequiredLicense.SelectedItem) { 'main license' }
+            if (-not $dateEmployeeHireDate.SelectedDate -and (($txtUserToCopy.Text.Trim() -and -not $cbSkipPsaMember.IsChecked) -or $rbAccessPass.IsChecked)) { 'hire date' }
+        )
+        $tbMissing.Text = if ($missing) { "Still needed: $($missing -join ', ')" } else { '' }
     }
 
     # Function to load JSON data
@@ -1977,6 +1991,7 @@ function Get-NewUserRequest {
                     }
                 }
 
+                & $updateMatches
                 Show-CustomAlert -Message "JSON file loaded successfully" -AlertType "Success" -Title "Success" -Owner $window
             } catch {
                 Show-CustomAlert -Message "Error loading JSON file: $_" -AlertType "Error" -Title "Error" -Owner $window
@@ -2336,11 +2351,7 @@ function Get-NewUserRequest {
             $txtCountry.Text = $UserData.country
             $cbInstallSapience.IsChecked = [bool]$UserData.installSapience
 
-            # Set usage location
-            if ($UserData.usageLocation) {
-                $cboUsageLocation.SelectedItem = $UserData.usageLocation
-            }
-
+            & $updateMatches
             Show-CustomAlert -Message "HiBob data loaded successfully" -AlertType "Success" -Title "Success" -Owner $window
         } catch {
             Show-CustomAlert -Message "Error populating form from HiBob data: $_" -AlertType "Error" -Title "Error" -Owner $window
@@ -2374,7 +2385,10 @@ function Get-NewUserRequest {
         $txtState.Text = ""
         $txtPostalCode.Text = ""
         $txtCountry.Text = ""
+        $cboUsageLocation.SelectedValue = "US"
         $cbInstallSapience.IsChecked = $false
+        $rbPassword.IsChecked = $true
+        $txtTicketNumber.Text = ""
         #$lstDepartmentGroups.SelectedItems.Clear()
         Show-StatusMessage -Message "Form has been reset" -Type "Info"
     }
@@ -2389,21 +2403,8 @@ function Get-NewUserRequest {
             return $value.Trim()
         }
 
-        # Determine usageLocation with priority: Country field > Remote City > ComboBox
-        $autoUsageLocation = Get-UsageLocationFromFields -CountryText $txtCountry.Text -CityText $txtCity.Text -CountryMap $CountryMap
-
-        if ($autoUsageLocation) {
-            $usageLocation = $autoUsageLocation
-        } elseif ($cboUsageLocation.SelectedValue) {
-            $usageLocation = $cboUsageLocation.SelectedValue
-        } else {
-            $usageLocation = ""
-        }
-
-        # Sync ComboBox to detected value
-        if ($usageLocation) {
-            $cboUsageLocation.SelectedValue = $usageLocation
-        }
+        # The dropdown follows the Country and City fields as they change, and can then be changed by hand
+        $usageLocation = "$($cboUsageLocation.SelectedValue)"
 
         # Store form data in a custom object
         $formData = [PSCustomObject]@{
@@ -2440,6 +2441,10 @@ function Get-NewUserRequest {
             Send8x8ProvisioningTicket = $false
             InstallSapience           = $false
             cloudOnly                 = $true
+            useAccessPass             = [bool]$rbAccessPass.IsChecked
+            selectedGroups            = @(Get-SelectedGroups)
+            ticketNumber              = Get-ValueOrNull $txtTicketNumber.Text
+            skipPsaMember             = [bool]$cbSkipPsaMember.IsChecked
         }
 
         # Store required licenses in an array of objects with DisplayName and SkuId
@@ -2567,12 +2572,29 @@ function Get-NewUserRequest {
             $RequiredLicense  # ComboBox for Required License
         )
 
-        # Validate DisplayName for "First Last" format using a regex pattern
-        $namePattern = "^[A-Za-z]+\s[A-Za-z]+$"  # Matches First Last format with only letters
+        # Validate DisplayName: two or more names, allowing accents, apostrophes, hyphens and periods
+        $namePattern = $displayNamePattern
 
         if (-not $DisplayName -or $DisplayName -notmatch $namePattern) {
             # Invalid format or empty
             Show-CustomAlert -Message "Please enter a valid full name (First Last)" -Owner $window
+            return $false
+        }
+
+        # PSA members are created from the template user and need a hire date
+        if (-not [string]::IsNullOrWhiteSpace($txtUserToCopy.Text) -and -not $cbSkipPsaMember.IsChecked -and -not $dateEmployeeHireDate.SelectedDate) {
+            Show-CustomAlert -Message "Please select a hire date. It is required to create the ConnectWise user." -Owner $window
+            return $false
+        }
+
+        # An access pass starts on the hire date
+        if ($rbAccessPass.IsChecked -and -not $dateEmployeeHireDate.SelectedDate) {
+            Show-CustomAlert -Message "Please select a hire date. A Temporary Access Pass starts on that day." -Owner $window
+            return $false
+        }
+
+        if ($txtTicketNumber.Text.Trim() -and $txtTicketNumber.Text.Trim() -notmatch '^\d{1,10}$') {
+            Show-CustomAlert -Message "The ConnectWise ticket number can only contain digits." -Owner $window
             return $false
         }
 
@@ -2585,7 +2607,7 @@ function Get-NewUserRequest {
 
         # Validate required license availability
         $requiredLicenseText = $cboRequiredLicense.SelectedItem.Content
-        if ($requiredLicenseText -match "\(Available:\s*(\d+)\)") {
+        if ($requiredLicenseText -match "\(Available:\s*(-?\d+)\)") {
             $availableLicenses = [int]$Matches[1]
             if ($availableLicenses -le 0) {
                 $licenseName = $requiredLicenseText -replace '\s*\(Available:.*\)', ''
@@ -2597,7 +2619,7 @@ function Get-NewUserRequest {
         # Validate ancillary licenses availability
         foreach ($selectedItem in $lstAncillaryLicenses.SelectedItems) {
             $licenseText = $selectedItem.Content
-            if ($licenseText -match "\(Available:\s*(\d+)\)") {
+            if ($licenseText -match "\(Available:\s*(-?\d+)\)") {
                 $availableLicenses = [int]$Matches[1]
                 if ($availableLicenses -le 0) {
                     $licenseName = $licenseText -replace '\s*\(Available:.*\)', ''
@@ -2607,7 +2629,14 @@ function Get-NewUserRequest {
             }
         }
 
-        # If both validations pass, return true
+        # The user to copy must be one active person, and their groups must have been read
+        $templateProblem = Update-TemplateMatch
+        if ($templateProblem) {
+            Show-CustomAlert -Message $templateProblem -Owner $window
+            return $false
+        }
+
+        # If all validations pass, return true
         return $true
     }
 
@@ -2704,8 +2733,7 @@ function Get-NewUserRequest {
             }
         }
 
-        # No match
-        return $CountryMap["United States"]
+        # No match: return nothing, so the dropdown keeps its value (United States unless changed)
     }
 
     # Function to initialize department groups
@@ -2778,23 +2806,101 @@ function Get-NewUserRequest {
             Invoke-LoadJsonFile
         })
     $btnSaveJson.Add_Click({ Save-JsonData })
-    $btnReset.Add_Click({ Reset-Form })
+    # Pasting from HiBob also resets the form, but must not silently switch the ConnectWise user back on
+    $btnReset.Add_Click({
+            $cbSkipPsaMember.IsChecked = $false
+            Reset-Form
+        })
     $btnRefreshLicenses.Add_Click({ Initialize-Licenses })
     #$btnRefreshDepartments.Add_Click({ Initialize-DepartmentGroups })
-    $btnSubmit.Add_Click({
-            # Run the validation first
-            $isValid = Invoke-ValidateForm -DisplayName $txtDisplayName.Text -RequiredLicense $cboRequiredLicense
 
-            if ($isValid -eq $true) {
-                # If validation passes, collect the form data
-                $formData = Get-FormData
-                $Window.Close()  # Close the window after submission
-                return $formData  # Return the form data
-            } else {
-                # If validation fails, do not close the window and optionally show a message
-                Write-StatusMessage "Validation failed. Please fix the errors and try again." -Type ERROR
-            }
+    # A changed name clears the old match and groups straight away
+    $txtManager.Add_TextChanged({ $tbManagerMatch.Text = '' })
+    $txtManager.Add_LostFocus({ $null = Update-PersonMatch -TextBox $txtManager -Label $tbManagerMatch })
+    $txtUserToCopy.Add_TextChanged({
+            $formState.CheckedFor = $null
+            $formState.GroupsFor = $null
+            $tbTemplateMatch.Text = ''
+            $tbGroupCount.Text = 'Groups'
+            $pnlGroups.Children.Clear()
+            Update-FormHints
         })
+    $updateTemplate = {
+        $null = Update-TemplateMatch
+        Update-FormHints
+    }
+    $txtUserToCopy.Add_LostFocus($updateTemplate)
+    $cboCopyUserOperations.Add_SelectionChanged($updateTemplate)
+
+    # After loading HiBob or JSON data, look up both people at once
+    $updateMatches = {
+        $null = Update-PersonMatch -TextBox $txtManager -Label $tbManagerMatch
+        & $updateTemplate
+    }
+
+    $btnAllGroups.Add_Click({
+            foreach ($box in $pnlGroups.Children) { if (-not $box.Tag.isAssignableToRole) { $box.IsChecked = $true } }
+            Update-FormHints
+        })
+    $btnNoGroups.Add_Click({
+            foreach ($box in $pnlGroups.Children) { $box.IsChecked = $false }
+            Update-FormHints
+        })
+
+    # Fill in the display name from the first and last name, unless one was typed
+    foreach ($nameBox in @($txtGivenName, $txtSurname)) {
+        $nameBox.Add_LostFocus({
+                if (-not $txtDisplayName.Text -and $txtGivenName.Text.Trim() -and $txtSurname.Text.Trim()) {
+                    $txtDisplayName.Text = "$($txtGivenName.Text.Trim()) $($txtSurname.Text.Trim())"
+                }
+            })
+    }
+
+    # Keep the hints current
+    $updateHints = { Update-FormHints }
+    $txtDisplayName.Add_TextChanged($updateHints)
+    $txtTicketNumber.Add_TextChanged($updateHints)
+    foreach ($box in @($cbInstallSapience, $cbDisableSending8x8ProvisioningTicket, $cbSkipPsaMember, $cbTestMode)) {
+        $box.Add_Checked($updateHints)
+        $box.Add_Unchecked($updateHints)
+    }
+    foreach ($list in @($cboRequiredLicense, $lstAncillaryLicenses)) { $list.Add_SelectionChanged($updateHints) }
+    $dateEmployeeHireDate.Add_SelectedDateChanged($updateHints)
+    $rbPassword.Add_Checked($updateHints)
+    $rbAccessPass.Add_Checked($updateHints)
+
+    # Clicking a button can itself load the groups, because it takes the focus off the user to copy.
+    # Remember what was on screen before the click, so groups nobody has seen are never accepted.
+    $submitForm = {
+        param ([bool]$Preview)
+
+        $groupsSeen = if ($formState.MouseDown) { $formState.GroupsAtMouseDown } else { $formState.GroupsFor }
+        $formState.MouseDown = $false
+
+        if ((Invoke-ValidateForm -DisplayName $txtDisplayName.Text -RequiredLicense $cboRequiredLicense) -ne $true) {
+            Write-StatusMessage "Validation failed. Please fix the errors and try again." -Type ERROR
+            return
+        }
+        if ($pnlGroupsArea.Visibility -eq 'Visible' -and $pnlGroups.Children.Count -gt 0 -and $formState.GroupsFor -ne $groupsSeen) {
+            Update-FormHints
+            $pnlGroupsArea.IsExpanded = $true
+            $pnlGroupsArea.BringIntoView()
+            Show-StatusMessage -Message "Check the groups to copy, then press the button again." -Type Warning
+            return
+        }
+
+        # Setting DialogResult closes the window and marks it as submitted
+        $script:PreviewMode = $Preview
+        $Window.DialogResult = $true
+    }
+    foreach ($button in @($btnPreview, $btnSubmit)) {
+        $button.Add_PreviewMouseLeftButtonDown({
+                $formState.MouseDown = $true
+                $formState.GroupsAtMouseDown = $formState.GroupsFor
+            })
+    }
+    $btnPreview.Add_Click({ & $submitForm $true })
+    $btnSubmit.Add_Click({ & $submitForm $false })
 
     $btnCancel.Add_Click({
             $Window.DialogResult = $false
@@ -3094,9 +3200,10 @@ function Get-NewUserRequest {
         [void]$cboTimeZone.Items.Add($timeZone)
     }
 
-    # Add validation for DisplayName
+    # Add validation for DisplayName (\u2019 is the curly apostrophe)
+    $displayNamePattern = "^\p{L}[\p{L}\p{M}'\u2019.\-]*(\s+\p{L}[\p{L}\p{M}'\u2019.\-]*)+$"
     $txtDisplayName.Add_TextChanged({
-            $namePattern = "^[A-Za-z]+\s[A-Za-z]+$"
+            $namePattern = $displayNamePattern
             if ($this.Text -and -not ($this.Text -match $namePattern)) {
                 $this.BorderBrush = 'Red'
                 $this.BorderThickness = 2
@@ -3114,8 +3221,6 @@ function Get-NewUserRequest {
 
         if ($newUsageLocation) {
             $cboUsageLocation.SelectedValue = $newUsageLocation
-        } else {
-            $cboUsageLocation.SelectedIndex = -1
         }
     }
 
@@ -3123,11 +3228,24 @@ function Get-NewUserRequest {
     $txtCountry.Add_TextChanged($UpdateUsageLocation)
     $txtCity.Add_TextChanged($UpdateUsageLocation)
 
-    # Show the form
-    $Window.ShowDialog() | Out-Null
+    Update-FormHints
+
+    # Show the form. Cancel and the X button both leave this as something other than $true.
+    if ($Window.ShowDialog() -ne $true) {
+        return $null
+    }
 
     # Return the form data
     return Get-FormData
+}
+
+function ConvertTo-ODataValue {
+    <#
+        .SYNOPSIS
+            Escapes a value for use inside a quoted OData string in a URL.
+    #>
+    param ([string]$Value)
+    return [uri]::EscapeDataString($Value.Replace("'", "''"))
 }
 
 # Main Exection Functions
@@ -3137,7 +3255,7 @@ function Test-EntraUserIsDisabled {
         [string]$UserToCheck
     )
     try {
-        $graphQuery = "https://graph.microsoft.com/v1.0/users?`$filter=displayName eq '$UserToCheck' or userPrincipalName eq '$UserToCheck'&`$select=accountEnabled"
+        $graphQuery = "https://graph.microsoft.com/v1.0/users?`$filter=displayName eq '$(ConvertTo-ODataValue $UserToCheck)' or userPrincipalName eq '$(ConvertTo-ODataValue $UserToCheck)'&`$select=accountEnabled"
         $userResult = Invoke-RestMethod -Method GET -Uri $graphQuery -Headers $script:GraphHeaders
         if ($userResult.value.Count -eq 1) {
             return -not $userResult.value[0].accountEnabled
@@ -3160,7 +3278,7 @@ function Get-EntraUserCopiedAttributes {
         Write-StatusMessage -Message "Getting template user details for: $UserToCopy" -Type INFO
 
         # Build Graph API query with proper version
-        $graphQuery = "https://graph.microsoft.com/v1.0/users?`$filter=displayName eq '$UserToCopy' or userPrincipalName eq '$UserToCopy'&`$select=id,userPrincipalName,displayName,companyName,officeLocation,jobTitle,department,faxNumber,streetAddress,city,state,postalCode,country"
+        $graphQuery = "https://graph.microsoft.com/v1.0/users?`$filter=displayName eq '$(ConvertTo-ODataValue $UserToCopy)' or userPrincipalName eq '$(ConvertTo-ODataValue $UserToCopy)'&`$select=id,userPrincipalName,displayName,companyName,officeLocation,jobTitle,department,faxNumber,streetAddress,city,state,postalCode,country"
 
         $templateUserGraph = Invoke-RestMethod -Method GET -Uri $graphQuery -Headers $script:GraphHeaders
 
@@ -3280,18 +3398,19 @@ function New-UserProperties {
 
         # Common logic: Determine first and last name
         if (-not $FirstName -or -not $LastName) {
-            $nameParts = $DisplayName -split ' '
+            $nameParts = @($DisplayName.Trim() -split '\s+')
             if ($nameParts.Count -lt 2) {
                 Write-StatusMessage -Message "Invalid display name format: Must include first and last name" -Type ERROR
                 Exit-Script -Message "Display name must include first and last name" -ExitCode GeneralError
             }
-            $FirstName = $nameParts[-2]  # Second to last part
-            $LastName = $nameParts[-1]   # Last part
+            $FirstName = $nameParts[0]
+            $LastName = $nameParts[1..($nameParts.Count - 1)] -join ' '  # Keeps names like "De La Cruz" whole
         }
 
         # Generate account name based on mode
         if (-not $userPrincipalName) {
-            $accountName = ($FirstName + '.' + $LastName).ToLower()
+            # Drop accents, spaces and apostrophes, which are not safe in an address
+            $accountName = ($FirstName + '.' + $LastName).ToLower().Normalize([System.Text.NormalizationForm]::FormD) -replace '[^a-z0-9._-]'
             $userPrincipalName = ($accountName + $Domain).ToLower()
         } else {
             $accountName = ($userPrincipalName -split '@')[0]
@@ -3299,8 +3418,27 @@ function New-UserProperties {
 
         # Check Microsoft 365 for duplicates
         try {
-            $graphQuery = "https://graph.microsoft.com/v1.0/users?`$filter=userPrincipalName eq '$userPrincipalName' or mail eq '$userPrincipalName' or proxyAddresses/any(x:x eq 'SMTP:$userPrincipalName') or proxyAddresses/any(x:x eq 'smtp:$userPrincipalName')"
+            $graphQuery = "https://graph.microsoft.com/v1.0/users?`$filter=userPrincipalName eq '$(ConvertTo-ODataValue $userPrincipalName)' or mail eq '$(ConvertTo-ODataValue $userPrincipalName)' or proxyAddresses/any(x:x eq 'SMTP:$(ConvertTo-ODataValue $userPrincipalName)') or proxyAddresses/any(x:x eq 'smtp:$(ConvertTo-ODataValue $userPrincipalName)')"
             $mailbox = Invoke-RestMethod -Method GET -Uri $graphQuery -Headers $script:GraphHeaders
+
+            # Only an account this script created on this computer, and did not finish, can be continued
+            if (@($mailbox.value).Count -eq 1 -and (Test-Path (Get-PendingUserPath $mailbox.value[0].id))) {
+                $pendingUser = Get-Content (Get-PendingUserPath $mailbox.value[0].id) -Raw | ConvertFrom-Json
+                if ($pendingUser.UserId -eq $mailbox.value[0].id -and $pendingUser.DisplayName -eq $DisplayName) {
+                    Write-StatusMessage -Message "$userPrincipalName was created by an earlier run on $($pendingUser.Created) that did not finish." -Type WARN
+                    if ((Read-Host "Continue setting up that same account? (y/N)") -eq 'y') {
+                        return @{
+                            FirstName         = $FirstName
+                            LastName          = $LastName
+                            DisplayName       = $DisplayName
+                            mailNickname      = $accountName
+                            Email             = $userPrincipalName
+                            userPrincipalName = $mailbox.value[0].userPrincipalName
+                            ExistingUserId    = $mailbox.value[0].id
+                        }
+                    }
+                }
+            }
 
             if ($mailbox.value.Count -gt 0) {
                 Write-StatusMessage -Message "Email address $userPrincipalName already exists for mailbox: $($mailbox.value[0].displayName). Please try again." -Type WARN
@@ -3321,7 +3459,7 @@ function New-UserProperties {
                     $accountName = $formDuplicateEmail
                     $userPrincipalName = ($accountName + $Domain).ToLower()
 
-                    $graphQuery = "https://graph.microsoft.com/v1.0/users?`$filter=userPrincipalName eq '$userPrincipalName' or mail eq '$userPrincipalName' or proxyAddresses/any(x:x eq 'SMTP:$userPrincipalName') or proxyAddresses/any(x:x eq 'smtp:$userPrincipalName')"
+                    $graphQuery = "https://graph.microsoft.com/v1.0/users?`$filter=userPrincipalName eq '$(ConvertTo-ODataValue $userPrincipalName)' or mail eq '$(ConvertTo-ODataValue $userPrincipalName)' or proxyAddresses/any(x:x eq 'SMTP:$(ConvertTo-ODataValue $userPrincipalName)') or proxyAddresses/any(x:x eq 'smtp:$(ConvertTo-ODataValue $userPrincipalName)')"
                     $checkMailbox = Invoke-RestMethod -Method GET -Uri $graphQuery -Headers $script:GraphHeaders
 
                     if ($checkMailbox.value.Count -eq 0) {
@@ -3333,7 +3471,8 @@ function New-UserProperties {
                 }
             }
         } catch {
-            Write-StatusMessage -Message "Graph API validation passed - mailbox does not exist" -Type OK
+            Write-StatusMessage -Message "Could not check whether $userPrincipalName is already in use: $($_.Exception.Message)" -Type ERROR
+            Exit-Script -Message "Duplicate email check failed. No user was created." -ExitCode ConnectionError
         }
 
         # Return Cloud-Only properties
@@ -3341,7 +3480,7 @@ function New-UserProperties {
             FirstName         = $FirstName
             LastName          = $LastName
             DisplayName       = $DisplayName
-            mailNickname      = $FirstName + '.' + $LastName
+            mailNickname      = $accountName  # Matches the address, including one changed to avoid a duplicate
             Email             = $userPrincipalName
             userPrincipalName = $userPrincipalName
         }
@@ -3452,36 +3591,12 @@ function New-ReadablePassword {
 }
 
 function Confirm-UserCreation {
+    # Asks for a final yes. The details are shown by Show-Plan just before this.
     [CmdletBinding()]
-    param (
-        [Parameter(Mandatory)]
-        [ValidateNotNull()]
-        [hashtable]$NewUserProperties,
-
-        [Parameter()]
-        [string]$TemplateUser,
-
-        [Parameter(Mandatory)]
-        [string]$Password
-    )
+    param ()
 
     try {
-        Write-StatusMessage -Message "Preparing user creation summary" -Type INFO
-
-        # Build summary with consistent formatting
-        $summary = @"
-New User Details:
-----------------
-- Display Name    = $($NewUserProperties.DisplayName)
-- Email Address   = $($NewUserProperties.Email)
-- Password        = $Password
-- First Name      = $($NewUserProperties.FirstName)
-- Last Name       = $($NewUserProperties.LastName)
-- Template User   = $(if ($TemplateUser) {$TemplateUser} else {"No template user selected"})
-"@
-
-        # Display summary and get confirmation
-        Write-StatusMessage -Message $summary -Type SUMMARY
+        Write-Host ""
         Write-StatusMessage -Message "Please review the details above carefully" -Type WARN
         $confirmation = Read-Host "Do you want to proceed with user creation? (Y/N)"
 
@@ -3502,7 +3617,9 @@ function New-UserStandard {
     [CmdletBinding(SupportsShouldProcess)]
     param (
         [Parameter(Mandatory)][hashtable]$NewUser,
-        [Parameter()][string]$Password
+        [Parameter()][string]$Password,
+        # For access pass users: nobody knows the password, so they cannot be asked to change it
+        [Parameter()][switch]$NoPasswordChange
     )
 
     try {
@@ -3518,14 +3635,15 @@ function New-UserStandard {
             mailNickname      = $NewUser.mailNickname
             mail              = $NewUser.Email
             passwordProfile   = @{
-                forceChangePasswordNextSignIn = $true
+                forceChangePasswordNextSignIn = -not $NoPasswordChange
                 password                      = $Password
             }
         }
 
         if ($PSCmdlet.ShouldProcess($NewUser.DisplayName, "Create user in Microsoft Graph")) {
-            $null = Invoke-RestMethod -Method POST -Uri "https://graph.microsoft.com/v1.0/users" -Headers $script:GraphHeaders -Body ($newUserBody | ConvertTo-Json -Depth 10) -ContentType "application/json"
+            $createdUser = Invoke-RestMethod -Method POST -Uri "https://graph.microsoft.com/v1.0/users" -Headers $script:GraphHeaders -Body ($newUserBody | ConvertTo-Json -Depth 10) -ContentType "application/json; charset=utf-8"
             Write-StatusMessage -Message "Successfully created user in Microsoft Graph: $($NewUser.DisplayName)" -Type OK
+            return $createdUser.id
         }
 
     } catch {
@@ -3544,7 +3662,10 @@ function Set-UserOptionalFields {
         [pscustomobject]$UserInput,
 
         [Parameter()]
-        [pscustomobject]$TemplateAttributes
+        [pscustomobject]$TemplateAttributes,
+
+        [Parameter(Mandatory)]
+        [string]$UserId
     )
 
     function Format-PhoneNumber {
@@ -3656,28 +3777,7 @@ function Set-UserOptionalFields {
         if ($mergedInput.country) { $updateBody.country = $mergedInput.country }
 
         if ($updateBody.Count -gt 0) {
-            $userQuery = "https://graph.microsoft.com/v1.0/users?`$filter=userPrincipalName eq '$Identity'"
-            $maxRetries = 5
-            $retryDelaySec = 10
-            $user = $null
-
-            for ($attempt = 1; $attempt -le $maxRetries; $attempt++) {
-                $user = Invoke-RestMethod -Method GET -Uri $userQuery -Headers $script:GraphHeaders
-                if ($user.value.Count -gt 0) { break }
-
-                if ($attempt -lt $maxRetries) {
-                    Write-StatusMessage -Message "User not found: $Identity (attempt $attempt/$maxRetries), retrying in ${retryDelaySec}s..." -Type WARN
-                    Start-Sleep -Seconds $retryDelaySec
-                }
-            }
-
-            if ($user.value.Count -eq 0) {
-                Write-StatusMessage -Message "User not found after $maxRetries attempts: $Identity" -Type ERROR
-                return
-            }
-
-            $userId = $user.value[0].id
-            Invoke-RestMethod -Method PATCH -Uri "https://graph.microsoft.com/v1.0/users/$userId" -Headers $script:GraphHeaders -Body ($updateBody | ConvertTo-Json -Depth 10) -ContentType "application/json" | Out-Null
+            $null = Invoke-GraphWithRetry -Method PATCH -Uri "https://graph.microsoft.com/v1.0/users/$UserId" -Body $updateBody -RetryNotFound
         }
 
         Write-StatusMessage -Message "Successfully set optional fields for user: $Identity" -Type OK
@@ -3693,48 +3793,26 @@ function Set-UserManager {
         [string]$Identity,
 
         [Parameter(Mandatory)]
-        [string]$ManagerInput
+        [string]$ManagerInput,
+
+        [Parameter(Mandatory)]
+        [string]$UserId
     )
 
     try {
         Write-StatusMessage -Message "Setting manager for user: $Identity" -Type INFO
 
         # Microsoft 365 manager setting
-        $graphQuery = "https://graph.microsoft.com/v1.0/users?`$filter=displayName eq '$ManagerInput' or userPrincipalName eq '$ManagerInput'"
+        $graphQuery = "https://graph.microsoft.com/v1.0/users?`$filter=displayName eq '$(ConvertTo-ODataValue $ManagerInput)' or userPrincipalName eq '$(ConvertTo-ODataValue $ManagerInput)'"
         $manager = Invoke-RestMethod -Method GET -Uri $graphQuery -Headers $script:GraphHeaders
 
         if ($manager.value.Count -gt 0) {
             $managerId = $manager.value[0].id
 
-            # Get the user's ID (with retry for filter index replication lag)
-            $graphQuery = "https://graph.microsoft.com/v1.0/users?`$filter=userPrincipalName eq '$Identity'"
-            $maxRetries = 5
-            $retryDelaySec = 10
-            $user = $null
-
-            for ($attempt = 1; $attempt -le $maxRetries; $attempt++) {
-                $user = Invoke-RestMethod -Method GET -Uri $graphQuery -Headers $script:GraphHeaders
-                if ($user.value.Count -gt 0) { break }
-
-                if ($attempt -lt $maxRetries) {
-                    Write-StatusMessage -Message "User not found: $Identity (attempt $attempt/$maxRetries), retrying in ${retryDelaySec}s..." -Type WARN
-                    Start-Sleep -Seconds $retryDelaySec
-                }
-            }
-
-            if ($user.value.Count -gt 0) {
-                $userId = $user.value[0].id
-
-                # Set the manager relationship
-                $updateBody = @{
-                    "@odata.id" = "https://graph.microsoft.com/v1.0/users/$managerId"
-                }
-
-                Invoke-RestMethod -Method PUT -Uri "https://graph.microsoft.com/v1.0/users/$userId/manager/`$ref" -Headers $script:GraphHeaders -Body ($updateBody | ConvertTo-Json) -ContentType "application/json" | Out-Null
-                Write-StatusMessage -Message "Successfully set manager for user: $Identity" -Type OK
-            } else {
-                Write-StatusMessage -Message "User '$Identity' not found in Microsoft Graph after $maxRetries attempts." -Type WARN
-            }
+            # Set the manager relationship
+            $managerBody = @{ "@odata.id" = "https://graph.microsoft.com/v1.0/users/$managerId" }
+            $null = Invoke-GraphWithRetry -Method PUT -Uri "https://graph.microsoft.com/v1.0/users/$UserId/manager/`$ref" -Body $managerBody -RetryNotFound
+            Write-StatusMessage -Message "Successfully set manager for user: $Identity" -Type OK
         } else {
             Write-StatusMessage -Message "Manager '$ManagerInput' not found in Microsoft Graph." -Type WARN
         }
@@ -3874,7 +3952,7 @@ function Wait-ForMailbox {
         [string]$Email,
 
         [int]$MaxWaitTime = 300, # Max wait time in seconds (3 minutes)
-        [int]$Interval = 30 # Interval between checks in seconds (30 seconds)
+        [int]$Interval = 10 # Interval between checks in seconds
     )
 
     Write-StatusMessage -Message "Waiting for mailbox to be created for $Email..." -Type INFO
@@ -3997,8 +4075,7 @@ function Get-CopyUserGroups {
     Write-StatusMessage -Message "Starting group collection from copy user" -Type INFO
 
     try {
-        $encodedFilter = [uri]::EscapeDataString("mail eq '$userToCopy'")
-        $uri = "https://graph.microsoft.com/v1.0/users?`$filter=$encodedFilter"
+        $uri = "https://graph.microsoft.com/v1.0/users?`$filter=userPrincipalName eq '$(ConvertTo-ODataValue $userToCopy)'"
 
         $retryCount = 0
         $success = $false
@@ -4019,13 +4096,11 @@ function Get-CopyUserGroups {
         } while (-not $success -and $retryCount -lt $MaxRetries)
 
         if (-not $userResponse.value -or $userResponse.value.Count -eq 0) {
-            Write-StatusMessage -Message "User '$userToCopy' not found" -Type WARN
-            return
+            throw "User '$userToCopy' not found"
         }
 
         if ($userResponse.value.Count -gt 1) {
-            Write-StatusMessage -Message "Multiple users found for '$userToCopy', skipping" -Type WARN
-            return
+            throw "Multiple users found for '$userToCopy'"
         }
 
         $copyUser = $userResponse.value[0]
@@ -4043,10 +4118,11 @@ function Get-CopyUserGroups {
             -not $_.onPremisesSyncEnabled
         } | ForEach-Object {
             [PSCustomObject]@{
-                id          = $_.id
-                displayName = $_.displayName
-                mail        = $_.mail
-                groupType   = if ($_.groupTypes -contains "Unified") {
+                id                 = $_.id
+                displayName        = $_.displayName
+                mail               = $_.mail
+                isAssignableToRole = [bool]$_.isAssignableToRole
+                groupType          = if ($_.groupTypes -contains "Unified") {
                     "Unified"
                 } elseif ($_.mailEnabled -and $_.securityEnabled) {
                     "Mail-Enabled Security"
@@ -4063,8 +4139,9 @@ function Get-CopyUserGroups {
         Write-StatusMessage -Message "Found $($filteredGroups.Count) groups for user '$userToCopy'" -Type INFO
         return $filteredGroups
     } catch {
+        # The form must be able to tell a failed read from a user without groups
         Write-StatusMessage -Message "Failed to get groups from copy user '$userToCopy': $($_.Exception.Message)" -Type ERROR
-        return
+        throw
     }
 }
 
@@ -4187,6 +4264,13 @@ function Add-UserToGroups {
                     $successCount++
                     Write-StatusMessage -Message "Successfully added user to Graph group: $($group.DisplayName)" -Type OK
                 } catch {
+                    # Already in the group, for example when continuing an earlier run
+                    if ("$($_.ErrorDetails.Message)" -match 'already exist') {
+                        $success = $true
+                        $successCount++
+                        Write-StatusMessage -Message "Already in Graph group: $($group.DisplayName)" -Type OK
+                        continue
+                    }
                     $retryCount++
                     if ($retryCount -lt $MaxRetries) {
                         # Check for specific Graph API errors
@@ -4234,6 +4318,12 @@ function Add-UserToGroups {
                         throw "Group does not have a mail address"
                     }
                 } catch {
+                    if ($_.Exception.Message -match 'already a member') {
+                        $success = $true
+                        $successCount++
+                        Write-StatusMessage -Message "Already in Exchange group: $($group.DisplayName)" -Type OK
+                        continue
+                    }
                     $retryCount++
                     if ($retryCount -lt $MaxRetries) {
                         Write-StatusMessage -Message "Attempt $retryCount of $MaxRetries failed for Exchange group '$($group.DisplayName)': $($_.Exception.Message)" -Type WARN
@@ -4483,7 +4573,7 @@ function Invoke-ConnectWiseManageAPI {
 
         [object]$Body,
 
-        [string]$BaseUrl = "https://service.mycompass.cloud",
+        [string]$BaseUrl = (Get-ConfigValue 'ConnectWiseManage.BaseUrl' 'https://service.mycompass.cloud'),
         [string]$Version = "v4_6_release/apis/3.0",
         [string]$ContentType = 'application/json',
 
@@ -4580,6 +4670,16 @@ function New-ConnectwisePSAMember {
 
         $templateMember = Invoke-ConnectWiseManageAPI @getTemplateMemberParameters
 
+        # A failed lookup is not the same as "not in PSA"
+        if (-not $templateMember.Success) {
+            return @{
+                Success      = $false
+                Reason       = 'LookupFailed'
+                Error        = "Template member lookup failed: $($templateMember.Error)"
+                ResponseBody = $templateMember.ResponseBody
+            }
+        }
+
         if ($templateMember.Content.Count -gt 1) {
             return @{
                 Success = $false
@@ -4610,7 +4710,7 @@ function New-ConnectwisePSAMember {
         $newUserIdentifier = if ($emailPrefix.Length -le 15) {
             $emailPrefix
         } else {
-            $initialsFormat = "$($newUser.GivenName[0].ToString().ToLower())$($newUser.Surname.ToLower())"
+            $initialsFormat = "$($newUser.GivenName[0].ToString().ToLower())$($newUser.Surname.ToLower())".Normalize([System.Text.NormalizationForm]::FormD) -replace '[^a-z0-9._-]'
             $initialsFormat.Substring(0, [Math]::Min(15, $initialsFormat.Length))
         }
 
@@ -4756,8 +4856,20 @@ function Invoke-ConnectWiseHomeActivation {
         [int]$MaxRetries = 3,
 
         [Parameter()]
-        [int]$RetryDelaySec = 3
+        [int]$RetryDelaySec = 3,
+
+        # The email sender and the activation link must both belong to one of these domains
+        [Parameter()]
+        [string[]]$AllowedDomains = @('connectwise.com')
     )
+
+    function Test-AllowedDomain {
+        param([string]$DomainName)
+        foreach ($allowedDomain in $AllowedDomains) {
+            if ($DomainName -eq $allowedDomain -or $DomainName -like "*.$allowedDomain") { return $true }
+        }
+        return $false
+    }
 
     function Invoke-WithRetry {
         param(
@@ -4808,52 +4920,51 @@ function Invoke-ConnectWiseHomeActivation {
 
         $message = $allMessages |
         Where-Object {
-            $_.subject -match "ConnectWise|activation|SSO"
+            $_.subject -match "ConnectWise|\bactivat|\bSSO\b" -and
+            (Test-AllowedDomain (($_.from.emailAddress.address -split '@')[-1]))
         } |
         Sort-Object receivedDateTime -Descending |
         Select-Object -First 1
 
         if (-not $message) {
-            throw "No ConnectWise activation email found."
+            throw "No activation email found from an allowed sender domain ($($AllowedDomains -join ', '))."
         }
 
         if (-not $message.body.content) {
             throw "Email body is empty."
         }
 
-        $body = [System.Net.WebUtility]::HtmlDecode($message.body.content)
-
-        $link = $null
-
-        # Primary: anchor tag
-        $anchorMatch = [regex]::Match(
-            $body,
-            '<a[^>]+href\s*=\s*["''](?<url>https?[^"''>]+)["'']',
+        # Collect every link, unwrapping Safe Links, and keep only HTTPS links to an allowed domain
+        $rejectedHosts = @()
+        $allowedLinks = @()
+        $linkMatches = [regex]::Matches(
+            $message.body.content,
+            '(?:href|originalsrc)\s*=\s*["''](?<url>https?://[^"''>]+)["'']',
             'IgnoreCase'
         )
 
-        if ($anchorMatch.Success) {
-            $link = $anchorMatch.Groups["url"].Value
-        }
+        foreach ($linkMatch in $linkMatches) {
+            $candidate = [System.Net.WebUtility]::HtmlDecode($linkMatch.Groups['url'].Value) -as [uri]
+            if ($candidate.Host -like '*.safelinks.protection.outlook.com') {
+                $candidate = [System.Web.HttpUtility]::ParseQueryString($candidate.Query)['url'] -as [uri]
+            }
+            if (-not $candidate.Host) { continue }
 
-        # Fallback: originalsrc
-        if (-not $link) {
-            $fallbackMatch = [regex]::Match(
-                $body,
-                'originalsrc\s*=\s*["'']([^"''>]+)',
-                'IgnoreCase'
-            )
-
-            if ($fallbackMatch.Success) {
-                $link = $fallbackMatch.Groups[1].Value
+            if ($candidate.Scheme -eq 'https' -and (Test-AllowedDomain $candidate.Host)) {
+                $allowedLinks += $candidate.AbsoluteUri
+            } else {
+                $rejectedHosts += $candidate.Host
             }
         }
 
-        if (-not $link) {
-            throw "SSO activation link not found in email body."
-        }
+        # Prefer a link that looks like an activation link over logos and footers
+        $link = $allowedLinks | Where-Object { $_ -match 'activat|confirm|verif' } | Select-Object -First 1
+        if (-not $link) { $link = $allowedLinks | Select-Object -First 1 }
 
-        $link = [System.Net.WebUtility]::HtmlDecode($link)
+        if (-not $link) {
+            $rejectedText = if ($rejectedHosts) { " Links to other domains were ignored: $(($rejectedHosts | Select-Object -Unique) -join ', ')." } else { '' }
+            throw "No activation link to an allowed domain found in email body.$rejectedText"
+        }
 
         Write-StatusMessage -Message "Activation link extracted. Attempting ConnectWise activation..." -Type INFO
 
@@ -4909,17 +5020,26 @@ function Start-NewUserFinalize {
         [ValidateNotNullOrEmpty()]
         [string]$Password,
 
+        [Parameter()]
+        [string]$CredentialLabel = 'Password',
+
         [Parameter(Mandatory)]
         [ValidateRange(0, [int]::MaxValue)]
         [int]$AssignedGroupCount,
 
-        [bool]$TemplateUserCheck,
+        [bool]$CredentialReady,
+
+        [string]$EmailSentTo,
+
+        [string]$Ticket8x8,
+
+        [string]$TicketSapience,
+
+        # Log entries before this one were already shown on the review screen
+        [int]$FirstLogEntry,
 
         [Parameter(Mandatory)]
         [pscustomobject]$UserInput,
-
-        [Parameter()]
-        [bool]$SkippedTemplateUserGroups = $false,
 
         [Parameter()]
         [hashtable]$GroupOperationSummary = @{
@@ -4946,145 +5066,76 @@ function Start-NewUserFinalize {
         Write-StatusMessage -Message "Warning: User object is missing required properties" -Type WARN
     }
 
-    # Calculate successful assignments
-    $totalSuccessful = $AssignedGroupCount - $GroupOperationSummary.TotalFailed
+    $valueOrDash = { param ($Value) if ($Value) { $Value } else { '-' } }
+    $failedGroups = @(@($GroupOperationSummary.CopyUserGroups.Failed) + @($GroupOperationSummary.DepartmentGroups.Failed) | Where-Object { $_ } | Select-Object -Unique)
+    $totalAttempted = $AssignedGroupCount + $GroupOperationSummary.TotalFailed
 
-    # Build summary parts
-    $summaryParts = @(
-        "SUMMARY OF ACTIONS",
-        "========================================",
-        "User Creation Status:",
-        "----------------------------------------",
-        "- EntraID: $($User.Id)",
-        "- Display Name: $($User.displayName)",
-        "- Email Address: $($User.mail)",
-        "- Password: $Password",
-        "- Template User: $(if ($TemplateUserCheck) {$UserInput.userToCopy} else {'No template user selected.'})",
-        "",
-        "Group Assignment Status:",
-        "----------------------------------------",
-        "- Total Groups Attempted: $AssignedGroupCount",
-        "- Successfully Added: $totalSuccessful",
-        "- Failed Additions: $($GroupOperationSummary.TotalFailed)"
-    )
+    # Everything that went wrong after the review screen. Retries are left out: a retry that fails is reported separately.
+    $problems = @($script:RunLog | Select-Object -Skip $FirstLogEntry | ForEach-Object {
+            if ($_ -match '^\[[^\]]+\] \[(?:WARN|ERROR)\] ([^\r\n]+)') { $Matches[1] }
+        } | Where-Object { $_ -notmatch '^(Attempt \d+ of|Stack Trace)|, retrying' } | Select-Object -Unique)
 
-    # ConnectWise PSA section
-    $summaryParts += @("", "Connectwise PSA Member Creation Status:", "----------------------------------------")
-    if ($ConnectwisePSAUserCreated) {
-        $summaryParts += "- Member Creation: $($ConnectwisePSAUserCreated.Success)"
-        if ($ConnectwisePSAUserCreated.Success -eq $true) {
-            $summaryParts += "- Member ID: $($ConnectwisePSAUserCreated.Content.id)"
-            $summaryParts += "- Member Username: $($ConnectwisePSAUserCreated.Content.identifier)"
-        } elseif ($ConnectwisePSAUserCreated.Reason -eq 'NoTemplateUser') {
-            $summaryParts += "- Skipped: No template user was selected. PSA member creation was not attempted."
-        } elseif ($ConnectwisePSAUserCreated.Reason -eq 'NotFound') {
-            $summaryParts += "- Skipped: Template user not found in Connectwise PSA. This is expected if the template user does not have a Connectwise PSA account."
-            $summaryParts += "Note: If a PSA account was intended, verify the template user email is correct and that the user exists as an active member in Connectwise PSA."
-        } else {
-            $summaryParts += "- Error: $($ConnectwisePSAUserCreated.Error)"
-        }
-        if ($ConnectwisePSAUserCreated.EngineerResult) {
-            $summaryParts += "- Primary Engineer Update: $($ConnectwisePSAUserCreated.EngineerResult.Success)"
-            if (-not $ConnectwisePSAUserCreated.EngineerResult.Success) {
-                $summaryParts += "- Error: $($ConnectwisePSAUserCreated.EngineerResult.Error)"
-            }
-        }
+    # ConnectWise result
+    $psa = $ConnectwisePSAUserCreated
+    $psaFailed = $false
+    $psaLine = if ($psa.Success) {
+        "ConnectWise   Created as $($psa.Content.identifier) (member $($psa.Content.id))"
+        if ($psa.EngineerResult -and -not $psa.EngineerResult.Success) { '! ConnectWise primary engineer could not be set' }
+    } elseif ($psa.Reason -eq 'SkippedByChoice') {
+        'ConnectWise   Skipped, as chosen on the form'
+    } elseif ($psa.Reason -eq 'NoTemplateUser') {
+        'ConnectWise   Skipped, no user to copy'
+    } elseif ($psa.Reason -eq 'NotFound') {
+        '! ConnectWise not created: the copied user has no active ConnectWise member'
     } else {
-        $summaryParts += "- Connectwise PSA user creation was not attempted."
+        $psaFailed = $true
+        '! ConnectWise user was not created'
     }
 
-    # Add group operation details
-    if ($GroupOperationSummary.CopyUserGroups.Count -gt 0) {
-        $summaryParts += @(
-            "",
-            "Template User Groups:",
-            "- Total Groups: $($GroupOperationSummary.CopyUserGroups.Count)",
-            "- Successfully Added: $($GroupOperationSummary.CopyUserGroups.Count - $GroupOperationSummary.CopyUserGroups.Failed.Count)"
+    # Tickets: a missing number means the ticket was wanted but could not be created
+    $ticketLine = {
+        param ($Label, $Wanted, $TicketId)
+        if (-not $Wanted) { "$($Label.PadRight(14))No" }
+        elseif ($script:TestMode) { "$($Label.PadRight(14))Skipped, as chosen on the form" }
+        elseif ($TicketId) { "$($Label.PadRight(14))Ticket #$TicketId created" }
+        else { "! $Label ticket was not created" }
+    }
+
+    $sections = [ordered]@{
+        'SIGN-IN DETAILS' = @(
+            "Name          $($User.displayName)"
+            "Email         $($User.mail)"
+            "$(if ($CredentialLabel -like '*Pass') { 'Access pass' } else { 'Password' })".PadRight(14) + $Password
         )
-        if ($GroupOperationSummary.CopyUserGroups.Groups.Count -gt 0) {
-            $summaryParts += "- Groups: $($GroupOperationSummary.CopyUserGroups.Groups -join ', ')"
-        }
-        if ($GroupOperationSummary.CopyUserGroups.Failed.Count -gt 0) {
-            $summaryParts += "- Failed Groups: $($GroupOperationSummary.CopyUserGroups.Failed -join ', ')"
-        }
-    }
-
-    if ($GroupOperationSummary.DepartmentGroups.Count -gt 0) {
-        $summaryParts += @(
-            "",
-            "Department Groups:",
-            "- Total Groups: $($GroupOperationSummary.DepartmentGroups.Count)",
-            "- Successfully Added: $($GroupOperationSummary.DepartmentGroups.Count - $GroupOperationSummary.DepartmentGroups.Failed.Count)"
+        'ACCOUNT'         = @(
+            "Manager       $(& $valueOrDash $ManagerDisplayName)"
+            "Copied from   $(& $valueOrDash $UserInput.userToCopy)"
+            "Groups        $(if ($totalAttempted -gt 0) { "$AssignedGroupCount of $totalAttempted added" } else { 'None copied' })"
+            $failedGroups | ForEach-Object { "! Not added: $_" }
+            $psaLine
+            "Entra ID      $($User.Id)"
         )
-        if ($GroupOperationSummary.DepartmentGroups.Groups.Count -gt 0) {
-            $summaryParts += "- Groups: $($GroupOperationSummary.DepartmentGroups.Groups -join ', ')"
-        }
-        if ($GroupOperationSummary.DepartmentGroups.Failed.Count -gt 0) {
-            $summaryParts += "- Failed Groups: $($GroupOperationSummary.DepartmentGroups.Failed -join ', ')"
-        }
-    }
-
-    # Add warnings and important notes
-    $warnings = @()
-
-    if ($SkippedTemplateUserGroups) {
-        $warnings += "Template group copy was skipped"
-    }
-
-    # Check for group count mismatches
-    $totalGroupsFound = $GroupOperationSummary.CopyUserGroups.Count + $GroupOperationSummary.DepartmentGroups.Count
-    if ($totalGroupsFound -ne $AssignedGroupCount) {
-        $warnings += "Group count mismatch detected: Found=$totalGroupsFound, Attempted=$AssignedGroupCount"
-    }
-
-    if ($GroupOperationSummary.TotalFailed -gt 0) {
-        $warnings += "Group assignments failed: $($GroupOperationSummary.TotalFailed) total failures"
-
-        # Add specific failure details
-        if ($GroupOperationSummary.CopyUserGroups.Failed.Count -gt 0) {
-            $warnings += "- Template user group failures: $($GroupOperationSummary.CopyUserGroups.Failed.Count)"
-        }
-        if ($GroupOperationSummary.DepartmentGroups.Failed.Count -gt 0) {
-            $warnings += "- Department group failures: $($GroupOperationSummary.DepartmentGroups.Failed.Count)"
-        }
-    }
-
-    if ($warnings.Count -gt 0) {
-        $summaryParts += @(
-            "",
-            "WARNINGS:",
-            "----------------------------------------"
+        'NOTIFICATIONS'   = @(
+            if ($script:TestMode) { 'Email         Skipped, as chosen on the form' }
+            elseif ($EmailSentTo) { "Email         Sent to $EmailSentTo" }
+            else { '! The new user email was not sent' }
+            & $ticketLine '8x8' $UserInput.Send8x8ProvisioningTicket $Ticket8x8
+            & $ticketLine 'Sapience' $UserInput.InstallSapience $TicketSapience
         )
-        $warnings | ForEach-Object {
-            $summaryParts += "- $_"
-        }
+        'PROBLEMS'        = @(if ($problems) { $problems | ForEach-Object { "! $_" } } else { 'none' })
+        'WHAT TO DO NOW'  = @(
+            if ($CredentialReady) { "Copy the $($CredentialLabel.ToLower()) now. It is not kept in the run log." }
+            else { '! Create the first sign-in details in the Entra portal.' }
+            if ($failedGroups -or $GroupOperationSummary.TotalFailed -gt 0) { '! Add the missing groups by hand.' }
+            if ($psaFailed) { '! Check ConnectWise. If there is no member, create one by hand and assign the SSO ID.' }
+        )
     }
-
-    # Add important notes
-    $summaryParts += @(
-        "",
-        "IMPORTANT NOTES:",
-        "----------------------------------------",
-        "1. Please record this password now - it should be needed for the user's first login.",
-        "2. Verify all group assignments in the EntraID portal.",
-        "3. Check the user's mailbox status in Exchange Online.",
-        "4. Review any warnings above and take appropriate action.",
-        "5. If any group assignments failed, manual remediation may be required."
-        "6. If Connectwise PSA member creation failed, please create the member manually and assign the SSO ID to complete setup."
-    )
-
-    # Display summary
-    try {
-        $summaryMessage = $summaryParts -join "`n"
-        Write-StatusMessage -Message $summaryMessage -Type SUMMARY
-    } catch {
-        Write-StatusMessage -Message "Failed to display summary message: $_" -Type WARN
-    }
+    Show-Plan -Title "$(if ($problems) { 'DONE, WITH PROBLEMS' } else { 'DONE' }): $($User.displayName) has been created" -Sections $sections
 }
 
 #EndRegion Functions
 
-Write-Host "`r  [✓] Functions loaded" -ForegroundColor Green
+Write-Host "`r  [✓] Functions loaded    " -ForegroundColor Green
 
 #region Main Execution
 
@@ -5107,7 +5158,7 @@ $progressSteps = @(
 )
 $script:totalSteps = $progressSteps.Count
 $script:currentStep = 0
-Write-Host "`r  [✓] Progress tracking initialized" -ForegroundColor Green
+Write-Host "`r  [✓] Progress tracking initialized    " -ForegroundColor Green
 
 Write-Host "`n  Beginning New User Request..." -ForegroundColor Cyan
 
@@ -5137,17 +5188,31 @@ try {
     $userInput = Get-NewUserRequest
 
     if (-not $userInput) {
-        Exit-Script -Message "Failed to get user input" -ExitCode ConfigError
+        Exit-Script -Message "Operation cancelled by user" -ExitCode Cancelled
     }
 
     # Set variables after input
     if ($userInput.TestModeEnabled -eq 'True') {
         $script:TestMode = $true
-        Write-StatusMessage -Message "Test mode enabled - using test email: $($config.TestMode.Email)" -Type INFO
+        if (-not $script:PreviewMode) { Write-StatusMessage -Message "Notifications will be skipped. Everything else is done for REAL." -Type WARN }
     }
     $script:TestEmailAddress = $config.TestMode.Email
+    $script:RunSubject = $userInput.displayName
+    $script:TicketNumber = $userInput.ticketNumber
+    if ($script:PreviewMode) { Write-StatusMessage -Message "PREVIEW: nothing will be created or changed." -Type WARN }
+
+    $psaTokenParameters = @{
+        CompanyId  = $config.ConnectWiseManage.CompanyId
+        PublicKey  = Get-ConfigSecret -Name 'Compass-ConnectWisePublicKey' -Fallback $config.ConnectWiseManage.PublicKey
+        PrivateKey = Get-ConfigSecret -Name 'Compass-ConnectWisePrivateKey' -Fallback $config.ConnectWiseManage.PrivateKey
+        ClientId   = $config.ConnectWiseManage.ClientId
+    }
+    $psaHeaders = Get-ConnectWiseManageToken @psaTokenParameters
+    $script:PsaHeaders = $psaHeaders
 
     # Process copy operations
+    $copyUserAttribues = $false
+    $copyUserGroups = $false
     switch ($userInput.copyUserOperations) {
         'Copy Attributes' { $copyUserAttribues = $true }
         'Copy Groups' { $copyUserGroups = $true }
@@ -5160,12 +5225,36 @@ try {
     # Step: Validation and Preparation (AD)
     Write-ProgressStep -StepName 'Validation'
 
-    $passwordResult = New-ReadablePassword -GitHubToken $config.GitHub.Token
-    if (-not $passwordResult) {
-        Exit-Script -Message "Failed to generate password" -ExitCode ConfigError
+    # Check permissions and ConnectWise before asking anything else
+    $directoryWrite = 'Directory.ReadWrite.All'
+    $neededPermissions = @{
+        'create users'    = @('User.ReadWrite.All', $directoryWrite)
+        'assign licenses' = @('LicenseAssignment.ReadWrite.All', 'User.ReadWrite.All', $directoryWrite)
+        'add to groups'   = @('GroupMember.ReadWrite.All', 'Group.ReadWrite.All', $directoryWrite)
+        'send email'      = @('Mail.Send')
+    }
+    if ($userInput.useAccessPass) {
+        $neededPermissions['create access passes'] = @('UserAuthMethod-TAP.ReadWrite.All', 'UserAuthenticationMethod.ReadWrite.All')
+    }
+    $readinessProblems = @(Test-RunReadiness -Permissions $neededPermissions)
+    foreach ($problem in $readinessProblems) { Write-StatusMessage -Message $problem -Type WARN }
+    if ($readinessProblems.Count -eq 0) { Write-StatusMessage -Message "Permissions and ConnectWise access look good" -Type OK }
+
+    if ($readinessProblems -match 'create access passes' -and -not $script:PreviewMode) {
+        Exit-Script -Message "The Graph app cannot create access passes. Nothing was created. Add the permission or choose Password." -ExitCode PermissionError
     }
 
-    $TemplateUserCheck = $false
+    # The person's sign-in: a password they are given, or an access pass created near the end of the run.
+    # With an access pass the account still needs a password, but it is random and nobody is told it.
+    if ($userInput.useAccessPass -or $script:PreviewMode) {
+        $passwordResult = [PSCustomObject]@{ PlainPassword = New-RandomSecret }
+    } else {
+        $passwordResult = New-ReadablePassword -GitHubToken (Get-ConfigSecret -Name 'Compass-GitHubToken' -Fallback $config.GitHub.Token)
+        if (-not $passwordResult) {
+            Exit-Script -Message "Failed to generate password" -ExitCode ConfigError
+        }
+    }
+    $script:RunSecrets.Add($passwordResult.PlainPassword)
 
     # Check is Template User is Enabled
     if ($userInput.userToCopy) {
@@ -5177,7 +5266,6 @@ try {
 
     # Get template user (if copying)
     if ($userInput.userToCopy) {
-        $TemplateUserCheck = $true
         $templateData = Get-TemplateUser -UserToCopy $userInput.userToCopy
         $templateUser = $templateData.TemplateUser
         $templateAttributes = $templateData.TemplateAttributes
@@ -5193,7 +5281,7 @@ try {
         if ($userInput.domain) {
             $domain = '@' + $userInput.domain
         } else {
-            $domain = '@compassmsp.com'
+            $domain = '@' + (Get-ConfigValue 'Company.Domain' 'compassmsp.com')
         }
     }
 
@@ -5220,48 +5308,130 @@ try {
         Exit-Script -Message "Failed to create user properties" -ExitCode UserNotFound
     }
 
-    # Show summary and get confirmation before creating
-    $confirmUserParams = @{
-        NewUserProperties = $newUserProperties
-        Password          = $passwordResult.PlainPassword
+    # The groups that were ticked on the form
+    $copyGroups = @()
+    if ($userInput.userToCopy -and $copyUserGroups) {
+        $copyGroups = @($userInput.selectedGroups)
     }
 
-    if ($templateUser) {
-        $confirmUserParams.TemplateUser = $userInput.userToCopy
+    # Copying the Sapience group means Sapience is needed too
+    if ($userInput.InstallSapience -eq $false -and ($copyGroups.displayName -contains 'SapienceIQ Users')) {
+        Write-StatusMessage -Message "Auto-enabling Sapience: 'SapienceIQ Users' found in template user groups" -Type INFO
+        $userInput.InstallSapience = $true
     }
 
-    Confirm-UserCreation @confirmUserParams
+    $requiredGroups = @(Get-ConfigValue 'Onboarding.RequiredGroups' @('All Company', 'Exclaimer - Default'))
+    if ($userInput.InstallSapience -eq $true) { $requiredGroups += 'SapienceIQ Users' }
+    $allLicenses = @(@($userInput.requiredLicense) + @($userInput.ancillaryLicense) | Where-Object { $_.SkuId })
+
+    # A required group that does not exist is skipped later, so say so now
+    try {
+        foreach ($missingGroup in @(Get-MissingGroups -Groups $requiredGroups)) {
+            $readinessProblems += "Required group '$missingGroup' does not exist and will be skipped"
+            Write-StatusMessage -Message $readinessProblems[-1] -Type WARN
+        }
+    } catch {
+        $readinessProblems += "The required groups could not be checked"
+        Write-StatusMessage -Message "$($readinessProblems[-1]): $($_.Exception.Message)" -Type WARN
+    }
+
+    # Preview and live runs show the same details
+    $valueOrDash = { param ($Value) if ($Value) { $Value } else { '-' } }
+    $sections = [ordered]@{
+        'PERSON'                                 = @(
+            "Name          $($newUserProperties.DisplayName)"
+            "Email         $($newUserProperties.Email)"
+            "Job title     $(& $valueOrDash $userInput.jobTitle)"
+            "Department    $(& $valueOrDash $userInput.department)"
+            "Manager       $(& $valueOrDash $userInput.manager)"
+            "Hire date     $(& $valueOrDash $userInput.employeeHireDate)"
+            if ($newUserProperties.ExistingUserId) { '! This account exists already. Its setup will be continued.' }
+        )
+        'ACCOUNT'                                = @(
+            "Sign-in       $(if ($userInput.useAccessPass) { "Temporary Access Pass from $($userInput.employeeHireDate)" } elseif ($script:PreviewMode) { 'Password' } else { "Password: $($passwordResult.PlainPassword)" })"
+            $allLicenses | ForEach-Object { "License       $($_.DisplayName)" }
+            "Copied from   $(& $valueOrDash $templateUser)$(if ($templateUser -and -not $copyUserAttribues) { ' (not the job details or address)' })"
+            "ConnectWise   $(if ($userInput.skipPsaMember) { 'Skipped, as chosen on the form' } elseif ($templateUser) { 'New member, copied from the same user' } else { 'Skipped, no user to copy' })"
+            "Emails        $(if ($script:TestMode) { 'Skipped, as chosen on the form' } else { 'Yes' })"
+            "8x8 ticket    $(if ($userInput.Send8x8ProvisioningTicket -and -not $script:TestMode) { 'Yes' } else { 'No' })"
+            "Sapience      $(if (-not $userInput.InstallSapience) { 'No' } elseif ($script:TestMode) { 'Yes, but no ticket' } else { 'Yes' })"
+        )
+        'REQUIRED GROUPS'                        = @(Format-PlanColumns $requiredGroups)
+        "GROUPS TO COPY ($($copyGroups.Count))" = @(
+            if ($copyGroups) { Format-PlanColumns @($copyGroups | ForEach-Object { if ($_.isAssignableToRole) { "! $($_.displayName) (can hold admin roles)" } else { $_.displayName } }) } else { 'none' }
+        )
+        'PROBLEMS'                               = @(if ($readinessProblems) { $readinessProblems | ForEach-Object { "! $_" } } else { 'none' })
+    }
+
+    if ($script:PreviewMode) {
+        Show-Plan -Title "PREVIEW: nothing has been created" -Sections $sections
+        Write-Host "`nPress Enter to exit..." -ForegroundColor Cyan
+        Read-Host | Out-Null
+        Exit-Script -Message "Preview finished. Nothing was created or changed." -ExitCode Success
+    }
+
+    Show-Plan -Title "REVIEW: this will be created for REAL" -Sections $sections
+    Confirm-UserCreation
 
     # Step: AD User Creation / Set Attributes
     Write-ProgressStep -StepName 'New User Creation'
 
-    $NewUserParams = @{
-        NewUser  = $newUserProperties
-        Password = $passwordResult.PlainPassword
-        #SecureStringPassword = $passwordResult.SecurePassword
+    $script:ChangesStarted = $true
+    $credentialReady = $true
+
+    # Filled in later and shown in the final summary
+    $firstLogEntry = $script:RunLog.Count
+    $newUserEmailSentTo = $null
+    $8x8TicketResults = $null
+    $sapienceTicketResults = $null
+
+    if ($newUserProperties.ExistingUserId) {
+        $newUserId = $newUserProperties.ExistingUserId
+        Write-StatusMessage -Message "Continuing with the existing account $($newUserProperties.Email)" -Type INFO
+
+        # The password from the earlier run was not kept, so set the new one
+        if (-not $userInput.useAccessPass) {
+            try {
+                $null = Invoke-GraphWithRetry -Method PATCH -Uri "https://graph.microsoft.com/v1.0/users/$newUserId" -Body @{
+                    passwordProfile = @{ forceChangePasswordNextSignIn = $true; password = $passwordResult.PlainPassword }
+                }
+                Write-StatusMessage -Message "New password set" -Type OK
+            } catch {
+                $credentialReady = $false
+                Write-StatusMessage -Message "Could not set the new password. Reset it in the Entra portal: $($_.Exception.Message)" -Type ERROR
+            }
+        }
+    } else {
+        $newUserId = New-UserStandard -NewUser $newUserProperties -Password $passwordResult.PlainPassword -NoPasswordChange:([bool]$userInput.useAccessPass)
+
+        # Lets this computer continue the setup if the run is interrupted
+        try {
+            Initialize-RunFolder
+            @{ UserId = $newUserId; DisplayName = $newUserProperties.DisplayName; Created = (Get-Date -Format 'yyyy-MM-dd HH:mm') } |
+            ConvertTo-Json | Set-Content -Path (Get-PendingUserPath $newUserId) -Encoding utf8
+        } catch {
+            Write-StatusMessage -Message "Could not save the progress marker. If this run is interrupted it cannot be continued: $_" -Type WARN
+        }
     }
-
-    New-UserStandard @NewUserParams
-
-    Write-StatusMessage -Message "Waiting for Entra replication and Graph availability of new user..." -Type INFO
-    Start-Sleep -Seconds 10
 
     # Set optional fields (from template + form)
     $setUserParams = @{
         UserInput = $userInput
         Identity  = $newUserProperties.userPrincipalName
+        UserId    = $newUserId
     }
 
-    if ($templateAttributes) {
+    if ($templateAttributes -and $copyUserAttribues) {
         $setUserParams.TemplateAttributes = $templateAttributes
     }
 
     Set-UserOptionalFields @setUserParams
 
     # Set manager
-    if ($userInput.manager -or $templateUserManager) {
+    if ($userInput.manager -or ($templateUserManager -and $copyUserAttribues)) {
         $setUserManagerParams = @{
             Identity = $newUserProperties.userPrincipalName
+            UserId   = $newUserId
         }
 
         if ($userInput.manager) {
@@ -5275,17 +5445,17 @@ try {
         Write-StatusMessage -Message 'No manager user object selected. Skipping...' -Type WARN
     }
 
-    # Sleep to allow Entra replication and Graph availability of new user object before proceeding with downstream operations
-    Write-StatusMessage -Message "Waiting for Entra replication and Graph availability of new user..." -Type INFO
-    Start-Sleep -Seconds 20
-
     # Get Created User object from Graph to retrieve properties for downstream operations (like group assignment and Sapience provisioning)
     $properties = 'Id', 'Mail', 'DisplayName', 'GivenName', 'Surname',
     'MobilePhone', 'JobTitle', 'Department', 'OfficeLocation', 'City', 'EmployeeId'
 
-    $uri = "https://graph.microsoft.com/v1.0/users/$($newUserProperties.Email)?`$select=$($properties -join ',')"
-
-    $newUserResponse = Invoke-RestMethod -Method GET -Uri $uri -Headers $script:GraphHeaders
+    # Later steps depend on these values, so wait until they show up
+    $expectedValues = @{}
+    foreach ($field in 'jobTitle', 'department', 'officeLocation') {
+        $expectedValues[$field] = if ($userInput.$field) { $userInput.$field } elseif ($copyUserAttribues) { $templateAttributes.$field } else { $null }
+    }
+    Write-StatusMessage -Message "Waiting for the new user's details to be available..." -Type INFO
+    $newUserResponse = Wait-ForNewUser -UserId $newUserId -Properties $properties -Expected $expectedValues
 
     $MgUser = @{}
     $properties | ForEach-Object { $MgUser[$_] = $newUserResponse.$_ }
@@ -5296,7 +5466,8 @@ try {
 
     # Get Manager of new user (for summary and Sapience provisioning)
     try {
-        $managerResponse = Invoke-RestMethod -Method GET -Uri "https://graph.microsoft.com/v1.0/users/$($MgUser.Id)/manager" -Headers $script:GraphHeaders
+        $managerWasSet = [bool]($userInput.manager -or ($templateUserManager -and $copyUserAttribues))
+        $managerResponse = Invoke-GraphWithRetry -Uri "https://graph.microsoft.com/v1.0/users/$($MgUser.Id)/manager" -MaxAttempts 4 -RetryNotFound:$managerWasSet
         $MgUser['Manager'] = $managerResponse
     } catch {
         $managerResponse = $null
@@ -5315,18 +5486,17 @@ try {
         usageLocation = if ($userInput.usageLocation) { $userInput.usageLocation } else { 'US' }
     }
 
-    Invoke-RestMethod -Method PATCH -Uri "https://graph.microsoft.com/v1.0/users/$($MgUser.id)" -Headers $script:GraphHeaders -Body ($updateUsageLocationBody | ConvertTo-Json) -ContentType "application/json" | Out-Null
+    $null = Invoke-GraphWithRetry -Method PATCH -Uri "https://graph.microsoft.com/v1.0/users/$($MgUser.id)" -Body $updateUsageLocationBody -RetryNotFound
 
-    # Sleep to allow usageLocation to propagate
-    Write-StatusMessage -Message "Waiting for Usage Location to propagate..." -Type INFO
-    Start-Sleep -Seconds 10
+    # Try all licenses in one call first
+    if (-not (Set-AllUserLicenses -UserId $MgUser.Id -License $allLicenses)) {
+        # Required license - will exit on failure
+        Set-UserLicenses -User $MgUser -License $userInput.requiredLicense -Required
 
-    # Required license - will exit on failure
-    Set-UserLicenses -User $MgUser -License $userInput.requiredLicense -Required
-
-    # Ancillary licenses - will continue on failure
-    if ($userInput.ancillaryLicense) {
-        Set-UserLicenses -User $MgUser -License $userInput.ancillaryLicense
+        # Ancillary licenses - will continue on failure
+        if ($userInput.ancillaryLicense) {
+            Set-UserLicenses -User $MgUser -License $userInput.ancillaryLicense
+        }
     }
 
     # Step: Wait for Mailbox
@@ -5377,7 +5547,6 @@ try {
     # Start Group Add Operations
     try {
 
-        $skippedTemplateUserGroups = $false
         $allFilteredGroups = [System.Collections.Generic.List[object]]::new()
         $groupOperationSummary = @{
             CopyUserGroups   = @{
@@ -5397,7 +5566,7 @@ try {
         if ($userInput.userToCopy -and $copyUserGroups) {
             Write-StatusMessage -Message 'Copy template user groups selected...' -Type INFO
             try {
-                $copyGroups = Get-CopyUserGroups -userToCopy $userInput.userToCopy
+                # Collected and reviewed before the user was created
                 if ($copyGroups.Count -gt 0) {
                     $allFilteredGroups.AddRange($copyGroups)
                     $groupOperationSummary.CopyUserGroups.Count = $copyGroups.Count
@@ -5413,8 +5582,7 @@ try {
                 $groupOperationSummary.TotalFailed += $copyGroups?.Count ?? 0
             }
         } else {
-            Write-StatusMessage -Message 'No copy operations selected. Trying group mapping via selected department group options.' -Type WARN
-            $skippedTemplateUserGroups = $true
+            Write-StatusMessage -Message 'No copy operations selected. Trying group mapping via selected department group options.' -Type INFO
         }
 
         # Process department groups if selected
@@ -5427,7 +5595,7 @@ try {
                     'SFL - ROC' = @('CMSP - SFL REGION', '[SFL] OnCall', '[SFL] Alerts')
                 }
 
-                $deptGroups = Get-DepartmentGroups -departments $userInput.DepartmentGroups -DepartmentMappings $setDepartmentMappings
+                $deptGroups = @(Get-DepartmentGroups -departments $userInput.DepartmentGroups -DepartmentMappings $setDepartmentMappings)
                 if ($deptGroups.Count -gt 0) {
                     $allFilteredGroups.AddRange($deptGroups)
                     $groupOperationSummary.DepartmentGroups.Count = $deptGroups.Count
@@ -5513,23 +5681,7 @@ try {
     }
 
     # Add user to required groups
-    $requiredGroups = @(
-        'All Company'
-        'KnowBe4'
-        'Exclaimer Default'
-    )
-
-    if ($userInput.InstallSapience -eq $true) {
-        $requiredGroups += 'SapienceIQ Users'
-    }
-
     Add-UserToRequiredGroups -User $mgUser -Groups $requiredGroups
-
-    # Auto-detect Sapience requirement from copied groups
-    if ($userInput.InstallSapience -eq $false -and ($copyGroups.DisplayName -contains 'SapienceIQ Users')) {
-        Write-StatusMessage -Message "Auto-enabling Sapience: 'SapienceIQ Users' found in template user groups" -Type INFO
-        $userInput.InstallSapience = $true
-    }
 
     # Step: Full Access to managedservices@compassmsp.com
     Write-ProgressStep -StepName 'Managed Service Mailbox Assignment'
@@ -5560,19 +5712,25 @@ try {
 
     $newPSAMemberResults = $null
 
-    $psaTokenParameters = @{
-        CompanyId  = $config.ConnectWiseManage.CompanyId
-        PublicKey  = $config.ConnectWiseManage.PublicKey
-        PrivateKey = $config.ConnectWiseManage.PrivateKey
-        ClientId   = $config.ConnectWiseManage.ClientId
-    }
-
-    $psaHeaders = Get-ConnectWiseManageToken @psaTokenParameters
-
     Write-ProgressStep -StepName 'Connectwise PSA Member Creation'
 
-    if (-not $templateData.TemplateUser) {
-        Write-StatusMessage -Message "No template user selected. Skipping Connectwise PSA user creation." -Type WARN
+    # An interrupted run may already have created the member
+    $existingPSAMember = $null
+    if ($newUserProperties.ExistingUserId -and -not $userInput.skipPsaMember) {
+        $existingPSAMember = Invoke-ConnectWiseManageAPI -Method 'GET' -Headers $psaHeaders -Endpoint 'system/members' -Conditions "officeemail='$($MgUser.Mail)' AND inactiveFlag=false"
+    }
+
+    if ($userInput.skipPsaMember) {
+        Write-StatusMessage -Message "Skipping the ConnectWise user, as chosen on the form" -Type INFO
+        $newPSAMemberResults = @{ Success = $false; Reason = 'SkippedByChoice' }
+    } elseif ($existingPSAMember -and -not $existingPSAMember.Success) {
+        Write-StatusMessage -Message "Could not check for an existing ConnectWise member, so none was created: $($existingPSAMember.Error)" -Type ERROR
+        $newPSAMemberResults = @{ Success = $false; Reason = 'LookupFailed'; Error = 'Could not check for an existing member. Check PSA manually.' }
+    } elseif ($existingPSAMember.Content) {
+        Write-StatusMessage -Message "ConnectWise member already exists from the earlier run. Check that it was activated." -Type WARN
+        $newPSAMemberResults = @{ Success = $true; Content = @($existingPSAMember.Content)[0] }
+    } elseif (-not $templateData.TemplateUser) {
+        Write-StatusMessage -Message "No template user selected. Skipping Connectwise PSA user creation." -Type INFO
         $newPSAMemberResults = @{
             Success = $false
             Reason  = 'NoTemplateUser'
@@ -5585,7 +5743,7 @@ try {
             TemplateUserEmail = $templateData.TemplateUser
             NewUser           = $MgUser
             NewUserHireDate   = $userInput.employeeHireDate
-            NewUserPassword   = $passwordResult.PlainPassword
+            NewUserPassword   = New-RandomSecret  # Never the Microsoft 365 password
             Headers           = $psaHeaders
         }
 
@@ -5611,6 +5769,26 @@ try {
 
     }
 
+    # First sign-in details for the email and the summary
+    $credentialLabel = 'Temporary Password'
+    $credentialValue = $passwordResult.PlainPassword
+    $credentialIntro = 'they will be prompted to set a new password upon first sign-in.'
+    if ($userInput.useAccessPass) {
+        $credentialLabel = 'Temporary Access Pass'
+        $credentialIntro = 'the access pass is used instead of a password and only works during the times shown. They should set up Microsoft Authenticator while it is valid.'
+        $accessPass = New-UserAccessPass -UserId $MgUser.Id -HireDate $userInput.employeeHireDate -TimeZoneId $userInput.timeZone
+        $credentialReady = $accessPass.Success
+        if ($credentialReady) { $credentialValue = "$($accessPass.Value) (valid $($accessPass.Valid))" }
+    }
+    if (-not $credentialReady) {
+        $credentialValue = 'Not available yet. Internal IT will provide it separately.'
+        $credentialIntro = 'the sign-in details will follow separately.'
+        Write-StatusMessage -Message "The first sign-in details must be created manually in the Entra portal" -Type ERROR
+    }
+
+    # Setup is complete enough that a repeat run should not continue this account
+    Remove-Item -Path (Get-PendingUserPath $newUserId) -Force -ErrorAction SilentlyContinue
+
     # Step: Send notifications
     Write-ProgressStep -StepName 'Notifications'
 
@@ -5622,11 +5800,11 @@ try {
             $emailSubject = "New Account Ready – $($MgUser.displayName)"
             $emailContent = @"
 Hi,<br><br>
-A new account has been provisioned and is ready for $($MgUser.displayName). Please share the credentials below with them directly - they will be prompted to set a new password upon first sign-in.<br><br>
+A new account has been provisioned and is ready for $($MgUser.displayName). Please share the credentials below with them directly - $credentialIntro<br><br>
 <strong>Account Details</strong><br>
 Display Name: $($MgUser.displayName)<br>
 Email Address: $($MgUser.Mail)<br>
-Temporary Password: $($passwordResult.PlainPassword)<br>
+$($credentialLabel): $([System.Net.WebUtility]::HtmlEncode($credentialValue))<br>
 $($newPSAMemberResults.Content.identifier ? "ConnectWise Manage Username: $($newPSAMemberResults.Content.identifier)<br>`n" : "")<br><br>
 <strong>Phone Number / Email Signature</strong><br>
 If the user's direct dial (DID) number needs to be added to their email signature, please notify Internal IT and provide the assigned number. This information should have been provided by the Telecom team. Once received, Internal IT will update the user's email signature accordingly.<br><br>
@@ -5651,7 +5829,7 @@ Thank you,<br>
             $PeopleOpsPartnerEmail = $null
             if ($userInput.peopleOpsPartner) {
                 try {
-                    $peopleOpsUri = "https://graph.microsoft.com/v1.0/users?`$filter=displayName eq '$($userInput.peopleOpsPartner)'&`$select=mail"
+                    $peopleOpsUri = "https://graph.microsoft.com/v1.0/users?`$filter=displayName eq '$(ConvertTo-ODataValue $userInput.peopleOpsPartner)'&`$select=mail"
                     $peopleOpsResponse = Invoke-RestMethod -Method GET -Uri $peopleOpsUri -Headers $script:GraphHeaders
                     if ($peopleOpsResponse.value.Count -gt 0) {
                         $PeopleOpsPartnerEmail = $peopleOpsResponse.value[0].mail
@@ -5671,6 +5849,7 @@ Thank you,<br>
             }
 
             Send-GraphMailMessage @newHireNotificationParameters
+            $newUserEmailSentTo = $newHireNotificationParameters.ToAddress
             Write-StatusMessage -Message "New user notification email sent successfully" -Type OK
         } catch {
             Write-StatusMessage -Message "Failed to send new user notification email: $($_.Exception.Message)" -Type ERROR
@@ -5739,14 +5918,14 @@ The user's start date is $($userInput.employeeHireDate). Please hold the welcome
                         identifier = 'CompassMSP'
                     }
                     board              = @{
-                        name = "Telecom Managed Services"
+                        name = Get-ConfigValue 'ConnectWiseManage.TelecomBoard' 'Telecom Managed Services'
                     }
                     status             = @{
                         name = "+New"
                     }
                 } | ConvertTo-Json -Depth 10
 
-                $baseUrl = 'https://service.mycompass.cloud/v4_6_release/apis/3.0'
+                $baseUrl = "$(Get-ConfigValue 'ConnectWiseManage.BaseUrl' 'https://service.mycompass.cloud')/v4_6_release/apis/3.0"
 
                 $8x8TicketResults = Invoke-RestMethod `
                     -Method Post `
@@ -5800,14 +5979,14 @@ Work Location Type (Custom Fields): $($MgUser.City)
                         identifier = 'CompassMSP'
                     }
                     board              = @{
-                        name = "Internal Service Desk"
+                        name = Get-ConfigValue 'ConnectWiseManage.InternalBoard' 'Internal Service Desk'
                     }
                     status             = @{
                         name = "+New"
                     }
                 } | ConvertTo-Json -Depth 10
 
-                $baseUrl = 'https://service.mycompass.cloud/v4_6_release/apis/3.0'
+                $baseUrl = "$(Get-ConfigValue 'ConnectWiseManage.BaseUrl' 'https://service.mycompass.cloud')/v4_6_release/apis/3.0"
 
                 $sapienceTicketResults = Invoke-RestMethod `
                     -Method Post `
@@ -5828,7 +6007,7 @@ Work Location Type (Custom Fields): $($MgUser.City)
         }
 
     } else {
-        Write-StatusMessage -Message "Test mode is enabled. Skipping Salesforce notification, 8x8 ticket and Sapience ticket creation." -Type INFO
+        Write-StatusMessage -Message "Skip notifications was ticked. No emails were sent and no 8x8 or Sapience tickets were created." -Type INFO
     }
 
     # Step: OneDrive Provisioning
@@ -5853,9 +6032,13 @@ Work Location Type (Custom Fields): $($MgUser.City)
         User                      = $MgUser
         ManagerDisplayName        = $managerResponse.displayName
         UserInput                 = $userInput
-        TemplateUserCheck         = $TemplateUserCheck
-        SkippedTemplateUserGroups = [bool]$skippedTemplateUserGroups
-        Password                  = $passwordResult.PlainPassword
+        Password                  = $credentialValue
+        CredentialLabel           = $credentialLabel
+        CredentialReady           = $credentialReady
+        EmailSentTo               = $newUserEmailSentTo
+        Ticket8x8                 = $8x8TicketResults.id
+        TicketSapience            = $sapienceTicketResults.id
+        FirstLogEntry             = $firstLogEntry
         AssignedGroupCount        = $groupAddResults.SuccessCount
         GroupOperationSummary     = $groupOperationSummary
         ConnectwisePSAUserCreated = $newPSAMemberResults
@@ -5888,10 +6071,5 @@ Work Location Type (Custom Fields): $($MgUser.City)
     # Clear the progress bar
     Write-Progress -Activity "New User Creation" -Status "Failed" -PercentComplete 100
 
-    if ($script:TestMode) {
-        Write-StatusMessage -Message "Test Mode: Unhandled exception. Entering nested prompt — all script variables accessible. Type 'exit' to resume." -Type WARN
-        $host.EnterNestedPrompt()
-    } else {
-        Exit-Script -Message "Script failed during execution" -ExitCode GeneralError
-    }
+    Exit-Script -Message "Script failed during execution" -ExitCode GeneralError
 }
