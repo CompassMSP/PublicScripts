@@ -60,7 +60,7 @@ $script:GraphHeaders = $null
                                - The log is saved before the final pause, so closing the window no longer skips it
                                - Removed the option to add a note to an existing ConnectWise ticket
                                - Removed the start time option; terminations always start right away
-                               - Added an option to keep their main license while removing the extra ones
+                               - Added Keep license, on by default, which keeps their main license and removes the extra ones
                                - Fixed inbox rules not being removed because the mailbox was given to Exchange twice
                                - Licenses that come from groups are waited for, and any license not removed is listed with the reason
                                - Failed license removals are retried for about two minutes instead of 15 seconds
@@ -1280,7 +1280,7 @@ function Get-UserTermination {
 
                 <!-- Extras -->
                 <TextBlock Style="{StaticResource SectionTitle}" Text="Extras"/>
-                $(New-FormRow '<StackPanel><CheckBox x:Name="chkOneDriveReadOnly" Content="Make OneDrive read-only"/><CheckBox x:Name="chkCancelMeetings" Content="Cancel meetings they organized" ToolTip="Sends a cancellation to everyone invited. This cannot be undone."/><CheckBox x:Name="chkKeepMainLicense" Content="Keep their main license" ToolTip="Keeps the license picked as the main one on the new user form, such as Microsoft 365 E3. Extra licenses are still removed."/></StackPanel>' '<StackPanel><CheckBox x:Name="chkTestMode" Content="Skip notifications" ToolTip="Sends no Salesforce or Vanta email, and creates no 8x8 ticket. The user is still terminated for real."/><CheckBox x:Name="chkSetOOO" Content="Set an out of office reply"/></StackPanel>')
+                $(New-FormRow '<StackPanel><CheckBox x:Name="chkOneDriveReadOnly" Content="Make OneDrive read-only"/><CheckBox x:Name="chkCancelMeetings" Content="Cancel meetings they organized" ToolTip="Sends a cancellation to everyone invited. This cannot be undone."/><CheckBox x:Name="chkKeepMainLicense" Content="Keep license" IsChecked="True" ToolTip="Keeps the license picked as the main one on the new user form, such as Microsoft 365 E3. Extra licenses are still removed."/></StackPanel>' '<StackPanel><CheckBox x:Name="chkTestMode" Content="Skip notifications" ToolTip="Sends no Salesforce or Vanta email, and creates no 8x8 ticket. The user is still terminated for real."/><CheckBox x:Name="chkSetOOO" Content="Set an out of office reply"/></StackPanel>')
                 <StackPanel Margin="0,0,0,14" Visibility="{Binding IsChecked, ElementName=chkSetOOO, Converter={StaticResource ShowWhenTicked}}">
                     $(New-FormField 'Out of office message (sent to people outside the company)' '<TextBox x:Name="txtOutOfOffice" Height="80" IsEnabled="False" TextWrapping="Wrap" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"/>')
                 </StackPanel>
@@ -1366,7 +1366,7 @@ function Get-UserTermination {
         $txtOutOfOffice.IsEnabled = $false
         $cboDevices.SelectedIndex = 0
         $chkCancelMeetings.IsChecked = $false
-        $chkKeepMainLicense.IsChecked = $false
+        $chkKeepMainLicense.IsChecked = $true
         Show-StatusMessage -Message "Form has been reset" -Type "Info"
     }
 
@@ -2833,7 +2833,7 @@ function Get-MainLicenseName {
 }
 
 function Get-LicensePlan {
-    # Splits the user's licenses into the ones to keep and to remove, for "Keep their main license"
+    # Splits the user's licenses into the ones to keep and to remove, for "Keep license"
     param (
         [Parameter(Mandatory)][string]$UserId,
 
@@ -3354,7 +3354,7 @@ function Start-Finalize {
 
         [bool]$SetAutoReply,
 
-        # Names of the licenses kept because of "Keep their main license"
+        # Names of the licenses kept because of "Keep license"
         [string[]]$KeptLicenses,
 
         # Vanta and Salesforce: $true if sent, $null if Salesforce was not needed. Ticket: the 8x8 ticket number.
