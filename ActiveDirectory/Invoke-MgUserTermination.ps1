@@ -55,7 +55,11 @@ $script:GraphHeaders = $null
                                - Extras have their own section, including Cancel meetings and Skip notifications
                                - An out of office reply needs a message, and is shown on the review and final summary
                                - Out of office replies keep their line breaks
+                               - Group ownership removal waits for the fallback owner to register, and failures show the reason and are listed for follow-up
                                - Eligible (PIM) admin roles are listed by name instead of ID
+                               - The log is saved before the final pause, so closing the window no longer skips it
+                               - Removed the option to add a note to an existing ConnectWise ticket
+                               - Removed the start time option; terminations always start right away
                                - Live runs show the same details as Preview before asking for confirmation
                                - Final summary uses the same layout and is always shown, listing every problem from the run
                                - Renamed Test Mode to Skip notifications, moved it under Extras and removed its debug prompt
@@ -237,8 +241,6 @@ Set-ConsoleProperties -QuickEditMode Disable -InsertMode Disable
 
 $script:TestMode = $false  # Default to false
 $script:PreviewMode = $false
-$script:ChangesStarted = $false
-$script:TicketNumber = $null
 $script:PsaHeaders = $null
 $script:RunSubject = $null
 $script:OneDriveUrl = $null
@@ -330,7 +332,7 @@ function Write-StatusMessage {
 function Save-RunRecord {
     <#
         .SYNOPSIS
-            Saves the run log, and adds a note to the ConnectWise ticket if one was given.
+            Saves the run log.
     #>
     param ([string]$Outcome)
 
@@ -351,17 +353,6 @@ function Save-RunRecord {
         $logPath = Join-Path $script:RunFolder "Termination_${safeSubject}_$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
         Set-Content -Path $logPath -Value "$header`r`n`r`n$($script:RunLog -join "`r`n")" -Encoding utf8
         Write-Host "  Run log saved to $logPath" -ForegroundColor Gray
-
-        if ($script:TicketNumber -and $script:PsaHeaders -and $script:ChangesStarted -and -not $script:TestMode) {
-            $problems = @($script:RunLog | Where-Object { $_ -match '^\[[^\]]+\] \[(WARN|ERROR)\]' } | Select-Object -First 40)
-            $noteText = "$header`nLog: $logPath on $env:COMPUTERNAME`n`nWarnings and errors:`n$(if ($problems) { $problems -join "`n" } else { 'None' })"
-            $note = Invoke-ConnectWiseManageAPI -Method 'POST' -Headers $script:PsaHeaders -Endpoint "service/tickets/$script:TicketNumber/notes" -Body @{ text = $noteText; internalAnalysisFlag = $true }
-            if ($note.Success) {
-                Write-Host "  Note added to ConnectWise ticket $script:TicketNumber" -ForegroundColor Gray
-            } else {
-                Write-Host "  Could not add a note to ConnectWise ticket $($script:TicketNumber): $($note.Error.Message)" -ForegroundColor Yellow
-            }
-        }
     } catch {
         Write-Host "  Could not save the run record: $_" -ForegroundColor Yellow
     }
@@ -1285,15 +1276,14 @@ function Get-UserTermination {
 
                 <!-- Extras -->
                 <TextBlock Style="{StaticResource SectionTitle}" Text="Extras"/>
-                $(New-FormRow '<StackPanel><CheckBox x:Name="chkOneDriveReadOnly" Content="Make OneDrive read-only"/><CheckBox x:Name="chkCancelMeetings" Content="Cancel meetings they organized" ToolTip="Sends a cancellation to everyone invited. This cannot be undone."/></StackPanel>' '<StackPanel><CheckBox x:Name="chkTestMode" Content="Skip notifications" ToolTip="Sends no Salesforce or Vanta email, and creates no 8x8 ticket or ticket note. The user is still terminated for real."/><CheckBox x:Name="chkSetOOO" Content="Set an out of office reply"/></StackPanel>')
+                $(New-FormRow '<StackPanel><CheckBox x:Name="chkOneDriveReadOnly" Content="Make OneDrive read-only"/><CheckBox x:Name="chkCancelMeetings" Content="Cancel meetings they organized" ToolTip="Sends a cancellation to everyone invited. This cannot be undone."/></StackPanel>' '<StackPanel><CheckBox x:Name="chkTestMode" Content="Skip notifications" ToolTip="Sends no Salesforce or Vanta email, and creates no 8x8 ticket. The user is still terminated for real."/><CheckBox x:Name="chkSetOOO" Content="Set an out of office reply"/></StackPanel>')
                 <StackPanel Margin="0,0,0,14" Visibility="{Binding IsChecked, ElementName=chkSetOOO, Converter={StaticResource ShowWhenTicked}}">
                     $(New-FormField 'Out of office message (sent to people outside the company)' '<TextBox x:Name="txtOutOfOffice" Height="80" IsEnabled="False" TextWrapping="Wrap" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"/>')
                 </StackPanel>
 
                 <Expander x:Name="expOptions" Header="More options" Margin="0,0,0,8">
                     <StackPanel Margin="0,12,0,0">
-                        $(New-FormRow (New-FormField 'Intune devices' '<ComboBox x:Name="cboDevices" SelectedIndex="0" ToolTip="Retire removes company data only. Wipe erases company-owned devices."><ComboBoxItem Content="Leave as they are"/><ComboBoxItem Content="Retire all"/><ComboBoxItem Content="Wipe company-owned, retire others"/></ComboBox>') (New-FormField 'Start at (yyyy-MM-dd HH:mm, blank = now)' '<TextBox x:Name="txtStartAt" ToolTip="This computer&apos;s time, up to 24 hours ahead. Keep the window open and the computer awake."/>'))
-                        $(New-FormRow (New-FormField 'Post result to ConnectWise ticket # (optional)' '<TextBox x:Name="txtTicketNumber" ToolTip="Adds an internal note with the result to this existing ticket. Nothing else on the ticket changes."/>') '')
+                        $(New-FormField 'Intune devices' '<ComboBox x:Name="cboDevices" SelectedIndex="0" HorizontalAlignment="Stretch" ToolTip="Retire removes company data only. Wipe erases company-owned devices."><ComboBoxItem Content="Leave as they are"/><ComboBoxItem Content="Retire all"/><ComboBoxItem Content="Wipe company-owned, retire others"/></ComboBox>')
                     </StackPanel>
                 </Expander>
             </StackPanel>
@@ -1372,8 +1362,6 @@ function Get-UserTermination {
         $txtOutOfOffice.IsEnabled = $false
         $cboDevices.SelectedIndex = 0
         $chkCancelMeetings.IsChecked = $false
-        $txtStartAt.Text = ""
-        $txtTicketNumber.Text = ""
         Show-StatusMessage -Message "Form has been reset" -Type "Info"
     }
 
@@ -1390,8 +1378,6 @@ function Get-UserTermination {
             SetOOO                  = [bool]$chkSetOOO.IsChecked
             DeviceAction            = @('None', 'Retire', 'Wipe')[[Math]::Max(0, $cboDevices.SelectedIndex)]
             CancelMeetings          = [bool]$chkCancelMeetings.IsChecked
-            StartAt                 = if ($txtStartAt.Text.Trim()) { [datetime]::ParseExact($txtStartAt.Text.Trim(), 'yyyy-MM-dd HH:mm', [cultureinfo]::InvariantCulture) } else { $null }
-            TicketNumber            = $txtTicketNumber.Text.Trim()
         }
     }
 
@@ -1408,8 +1394,6 @@ function Get-UserTermination {
         $tbMissing.Text = if ($missing) { "Still needed: $($missing -join ', ')" } else { '' }
         $options = @(
             if ($cboDevices.SelectedIndex -eq 1) { 'retire devices' } elseif ($cboDevices.SelectedIndex -eq 2) { 'WIPE DEVICES' }
-            if ($txtStartAt.Text.Trim()) { "start $($txtStartAt.Text.Trim())" }
-            if ($txtTicketNumber.Text.Trim()) { "ticket $($txtTicketNumber.Text.Trim())" }
         )
         $expOptions.Header = if ($options) { "More options: $($options -join ', ')" } else { 'More options' }
     }
@@ -1439,8 +1423,6 @@ function Get-UserTermination {
 
     # Keep the hints current
     $updateHints = { Update-FormHints }
-    $txtStartAt.Add_TextChanged($updateHints)
-    $txtTicketNumber.Add_TextChanged($updateHints)
     $cboDevices.Add_SelectionChanged($updateHints)
     $chkSetOOO.Add_Checked($updateHints)
     $chkSetOOO.Add_Unchecked($updateHints)
@@ -1449,20 +1431,6 @@ function Get-UserTermination {
 
     # Add button click handlers. Preview and Submit share the same validation.
     $submitForm = {
-            if ($txtTicketNumber.Text.Trim() -and $txtTicketNumber.Text.Trim() -notmatch '^\d{1,10}$') {
-                Show-ValidationError -Message "The ConnectWise ticket number can only contain digits."
-                return
-            }
-
-            if ($txtStartAt.Text.Trim()) {
-                $startAt = [datetime]::MinValue
-                $isDate = [datetime]::TryParseExact($txtStartAt.Text.Trim(), 'yyyy-MM-dd HH:mm', [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$startAt)
-                if (-not $isDate -or $startAt -le (Get-Date) -or $startAt -gt (Get-Date).AddHours(24)) {
-                    Show-ValidationError -Message "Enter a start time in the next 24 hours as yyyy-MM-dd HH:mm, or leave it blank to start now."
-                    return
-                }
-            }
-
             # Validate required user email
             if (-not $txtUserToTerminate.Text -or -not (Test-EmailAddress -Email $txtUserToTerminate.Text)) {
                 Show-ValidationError -Message "Please enter a valid email address for the user to terminate."
@@ -2415,6 +2383,7 @@ function Remove-UserGroupOwnership {
                         -ErrorAction Stop
 
                     $ownerCount = $ownersResponse.value.Count
+                    $fallbackAdded = $false
 
                     if ($ownerCount -le 1) {
 
@@ -2422,16 +2391,17 @@ function Remove-UserGroupOwnership {
 
                             if (-not $FallbackOwnerId) {
                                 Write-StatusMessage -Message "Fallback owner switch used but no FallbackOwnerId provided" -Type ERROR
+                                $script:failedSteps.Add("Ownership of '$($group.DisplayName)'")
                                 continue
                             }
 
-                            Write-StatusMessage -Message "User is sole owner. Adding fallback owner..." -Type WARN
+                            Write-StatusMessage -Message "User is sole owner. Adding fallback owner..." -Type INFO
 
                             $body = @{
                                 "@odata.id" = "https://graph.microsoft.com/v1.0/directoryObjects/$FallbackOwnerId"
                             } | ConvertTo-Json
 
-                            Invoke-RestMethod `
+                            $null = Invoke-RestMethod `
                                 -Method POST `
                                 -Uri "https://graph.microsoft.com/v1.0/groups/$($group.Id)/owners/`$ref" `
                                 -Headers $script:GraphHeaders `
@@ -2443,8 +2413,10 @@ function Remove-UserGroupOwnership {
 
                             # Track group for final export
                             $FallbackOwnerGroups += $group
+                            $fallbackAdded = $true
                         } else {
                             Write-StatusMessage -Message "Skipping $($group.DisplayName) - user is only owner" -Type ERROR
+                            $script:failedSteps.Add("Ownership of '$($group.DisplayName)'")
                             continue
                         }
                     }
@@ -2452,15 +2424,27 @@ function Remove-UserGroupOwnership {
                     # Remove ownership
                     $removeUri = "https://graph.microsoft.com/v1.0/groups/$($group.Id)/owners/$($User.Id)/`$ref"
 
-                    $null = Invoke-RestMethod `
-                        -Method DELETE `
-                        -Uri $removeUri `
-                        -Headers $script:GraphHeaders `
-                        -ErrorAction Stop
+                    # A new owner can take a moment to register, and Microsoft refuses to remove the last owner until then
+                    $maxAttempts = if ($fallbackAdded) { 6 } else { 1 }
+                    for ($attempt = 1; $true; $attempt++) {
+                        try {
+                            $null = Invoke-GraphWithRetry -Method DELETE -Uri $removeUri
+                            break
+                        } catch {
+                            # On a later attempt, 404 means an earlier one worked after all
+                            if ($attempt -gt 1 -and [int]$_.Exception.Response.StatusCode -eq 404) { break }
+                            if ($attempt -ge $maxAttempts) { throw }
+                            Write-StatusMessage -Message "Waiting for the new owner of $($group.DisplayName) to register..." -Type INFO
+                            Start-Sleep -Seconds 10
+                        }
+                    }
 
                     Write-StatusMessage -Message "Removed ownership from: $($group.DisplayName)" -Type OK
                 } catch {
-                    Write-StatusMessage -Message "Failed processing ownership for $($group.DisplayName)" -Type ERROR
+                    $reason = try { ($_.ErrorDetails.Message | ConvertFrom-Json -ErrorAction Stop).error.message } catch { $null }
+                    if (-not $reason) { $reason = $_.Exception.Message }
+                    Write-StatusMessage -Message "Failed to remove ownership of $($group.DisplayName): $reason" -Type ERROR
+                    $script:failedSteps.Add("Ownership of '$($group.DisplayName)'")
                 }
             }
 
@@ -2714,17 +2698,6 @@ function Invoke-DeviceCleanup {
     }
 }
 
-function Wait-UntilStart {
-    param ([Parameter(Mandatory)][datetime]$StartAt)
-
-    Write-StatusMessage -Message "Waiting until $($StartAt.ToString('yyyy-MM-dd HH:mm')). Keep this window open and the computer awake. Press Ctrl+C to cancel." -Type WARN
-    while (($remaining = $StartAt - (Get-Date)).TotalSeconds -gt 0) {
-        Write-Progress -Activity "Waiting to start" -Status "Starts in $([Math]::Floor($remaining.TotalHours))h $($remaining.Minutes)m"
-        Start-Sleep -Seconds ([Math]::Max(1, [Math]::Min(30, [Math]::Floor($remaining.TotalSeconds))))
-    }
-    Write-Progress -Activity "Waiting to start" -Completed
-}
-
 function Format-PlanColumns {
     # Lists names in two columns, read top to bottom. Long names and warnings get a line of their own.
     param ([string[]]$Items, [int]$Width = 40)
@@ -2782,7 +2755,6 @@ function Show-TerminationPlan {
         'PERSON'                       = @(
             "Name          $($UserInfo.selectMgUser.DisplayName)"
             "Email         $($UserInfo.selectMgUser.UserPrincipalName)"
-            "Start         $(if ($Request.StartAt) { $Request.StartAt.ToString('yyyy-MM-dd HH:mm') } else { 'Immediately' })"
         )
         'ACCOUNT'                      = @(
             'Entra         Disable, sign out everywhere, remove sign-in methods'
@@ -3315,6 +3287,9 @@ function Start-Finalize {
     Write-Host ""
     Write-StatusMessage "Script completed in $($duration.TotalMinutes.ToString('F2')) minutes" -Type INFO
 
+    # Save the log before the pause, so closing the window here loses nothing
+    Save-RunRecord -Outcome $(if ($script:failedSteps.Count -gt 0) { "Needs follow-up: $($script:failedSteps -join '; ')" } else { 'Success' })
+
     # Give user time to read/copy the summary
     Write-Host "`nPress Enter to exit..." -ForegroundColor Cyan
     Read-Host | Out-Null
@@ -3381,7 +3356,6 @@ try {
     }
     if ($script:PreviewMode) { Write-StatusMessage -Message "PREVIEW: nothing will be changed." -Type WARN }
     $script:RunSubject = $result.InputUser.Trim()
-    $script:TicketNumber = $result.TicketNumber
 
     $psaTokenParameters = @{
         CompanyId  = $config.ConnectWiseManage.CompanyId
@@ -3488,24 +3462,6 @@ try {
     $8x8TicketResults = $null
 
     $UserInfo.EntraAttributesBackedUp = Export-TerminationBackup -UserInfo $UserInfo
-
-    # All questions are answered. Wait for the start time, then sign in again because the tokens may have expired.
-    if ($result.StartAt) {
-        Wait-UntilStart -StartAt $result.StartAt
-        $script:GraphHeaders = Get-GraphToken -TenantId $($config.Graph.TenantId) -ClientId $($config.Graph.AppId) -ClientCert (Get-ServiceCert $($Config.Graph.CertificateSubject))
-        Disconnect-ExchangeOnline -Confirm:$false
-        Connect-ExchangeOnline -AppId $($config.ExchangeOnline.AppId) -Organization $Organization -CertificateThumbprint (Get-ServiceCert $($Config.ExchangeOnline.CertificateSubject)).Thumbprint -ShowBanner:$false
-
-        # Pick up AD group changes made while waiting
-        if ($UserInfo.selectUserFromAD) {
-            try {
-                $UserInfo.selectUserFromAD = Get-ADUser -Identity $UserInfo.selectUserFromAD.SamAccountName -Properties MemberOf -ErrorAction Stop
-            } catch {
-                Write-StatusMessage -Message "Could not refresh the AD account, using the details from earlier: $_" -Type WARN
-            }
-        }
-    }
-    $script:ChangesStarted = $true
 
     # Step: AD Tasks
     # Runs whenever an AD account was found, including one that is not linked to the Entra user

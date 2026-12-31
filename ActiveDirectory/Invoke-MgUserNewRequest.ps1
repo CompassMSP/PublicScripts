@@ -49,6 +49,8 @@ TODO: Add Department Group Mapping on line 3102 at $setDepartmentMappings
     Version    Date         Changes
     -------    ----------  -------------------------------------------------------
     4.6.3      2026-12-30   Feature Updates:
+                            - The log is saved before the final pause, so closing the window no longer skips it
+                            - Removed the option to add a note to an existing ConnectWise ticket
                             - Added an option to not create a ConnectWise user
                             - Live runs show the same details as Preview before asking for confirmation
                             - Shorter final summary in the same layout, listing every problem from the run
@@ -305,8 +307,6 @@ Set-ConsoleProperties -QuickEditMode Disable -InsertMode Disable
 
 $script:TestMode = $false  # Default to false
 $script:PreviewMode = $false
-$script:ChangesStarted = $false
-$script:TicketNumber = $null
 $script:PsaHeaders = $null
 $script:RunSubject = $null
 $script:RunRecordSaved = $false
@@ -868,7 +868,7 @@ function Initialize-RunFolder {
 function Save-RunRecord {
     <#
         .SYNOPSIS
-            Saves the run log with secrets removed, and adds a note to the ConnectWise ticket if one was given.
+            Saves the run log with secrets removed.
     #>
     param ([string]$Outcome)
 
@@ -888,17 +888,6 @@ function Save-RunRecord {
         $logPath = Join-Path $script:RunFolder "NewUser_${safeSubject}_$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
         Set-Content -Path $logPath -Value "$header`r`n`r`n$logText" -Encoding utf8
         Write-Host "  Run log saved to $logPath" -ForegroundColor Gray
-
-        if ($script:TicketNumber -and $script:PsaHeaders -and $script:ChangesStarted -and -not $script:TestMode) {
-            $problems = @($logText -split "`r`n" | Where-Object { $_ -match '^\[[^\]]+\] \[(WARN|ERROR)\]' } | Select-Object -First 40)
-            $noteText = "$header`nLog: $logPath on $env:COMPUTERNAME`n`nWarnings and errors:`n$(if ($problems) { $problems -join "`n" } else { 'None' })"
-            $note = Invoke-ConnectWiseManageAPI -Method 'POST' -Headers $script:PsaHeaders -Endpoint "service/tickets/$script:TicketNumber/notes" -Body @{ text = $noteText; internalAnalysisFlag = $true }
-            if ($note.Success) {
-                Write-Host "  Note added to ConnectWise ticket $script:TicketNumber" -ForegroundColor Gray
-            } else {
-                Write-Host "  Could not add a note to ConnectWise ticket $($script:TicketNumber): $($note.Error)" -ForegroundColor Yellow
-            }
-        }
     } catch {
         Write-Host "  Could not save the run record: $_" -ForegroundColor Yellow
     }
@@ -1721,7 +1710,7 @@ function Get-NewUserRequest {
                         </Expander>
                         <Expander x:Name="expOptions" Header="More options" Margin="0,0,0,8">
                             <StackPanel Margin="0,12,0,0">
-                                $(New-FormRow (New-FormField 'Post result to ConnectWise ticket # (optional)' '<TextBox x:Name="txtTicketNumber" ToolTip="Adds an internal note with the result to this existing ticket. Nothing else on the ticket changes."/>') (New-FormField 'Extras' '<CheckBox x:Name="cbInstallSapience" Content="Install Sapience"/><CheckBox x:Name="cbDisableSending8x8ProvisioningTicket" Content="Do not send the 8x8 ticket"/><CheckBox x:Name="cbSkipPsaMember" Content="Do not create a ConnectWise user" ToolTip="Also skips the ConnectWise activation. Tickets are still created."/><CheckBox x:Name="cbTestMode" Content="Skip notifications" ToolTip="Sends no emails to the manager or Salesforce, and creates no 8x8 or Sapience ticket or ticket note. The account is still created for real."/>'))
+                                $(New-FormRow '<StackPanel><CheckBox x:Name="cbInstallSapience" Content="Install Sapience"/><CheckBox x:Name="cbDisableSending8x8ProvisioningTicket" Content="Do not send the 8x8 ticket"/></StackPanel>' '<StackPanel><CheckBox x:Name="cbSkipPsaMember" Content="Do not create a ConnectWise user" ToolTip="Also skips the ConnectWise activation. Tickets are still created."/><CheckBox x:Name="cbTestMode" Content="Skip notifications" ToolTip="Sends no emails to the manager or Salesforce, and creates no 8x8 or Sapience ticket. The account is still created for real."/></StackPanel>')
                                 <WrapPanel Margin="0,8,0,0">
                                     <Button x:Name="btnLoadJson" Content="Load JSON" Margin="0,0,8,0"/>
                                     <Button x:Name="btnSaveJson" Content="Save JSON"/>
@@ -1839,7 +1828,6 @@ function Get-NewUserRequest {
         $licenseCount = $lstAncillaryLicenses.SelectedItems.Count
         $expLicenses.Header = if ($licenseCount) { "Extra licenses: $licenseCount selected" } else { 'Extra licenses' }
         $options = @(
-            if ($txtTicketNumber.Text.Trim()) { "ticket $($txtTicketNumber.Text.Trim())" }
             if ($cbInstallSapience.IsChecked) { 'Sapience' }
             if ($cbDisableSending8x8ProvisioningTicket.IsChecked) { 'no 8x8 ticket' }
             if ($cbSkipPsaMember.IsChecked) { 'no ConnectWise user' }
@@ -2388,7 +2376,6 @@ function Get-NewUserRequest {
         $cboUsageLocation.SelectedValue = "US"
         $cbInstallSapience.IsChecked = $false
         $rbPassword.IsChecked = $true
-        $txtTicketNumber.Text = ""
         #$lstDepartmentGroups.SelectedItems.Clear()
         Show-StatusMessage -Message "Form has been reset" -Type "Info"
     }
@@ -2443,7 +2430,6 @@ function Get-NewUserRequest {
             cloudOnly                 = $true
             useAccessPass             = [bool]$rbAccessPass.IsChecked
             selectedGroups            = @(Get-SelectedGroups)
-            ticketNumber              = Get-ValueOrNull $txtTicketNumber.Text
             skipPsaMember             = [bool]$cbSkipPsaMember.IsChecked
         }
 
@@ -2590,11 +2576,6 @@ function Get-NewUserRequest {
         # An access pass starts on the hire date
         if ($rbAccessPass.IsChecked -and -not $dateEmployeeHireDate.SelectedDate) {
             Show-CustomAlert -Message "Please select a hire date. A Temporary Access Pass starts on that day." -Owner $window
-            return $false
-        }
-
-        if ($txtTicketNumber.Text.Trim() -and $txtTicketNumber.Text.Trim() -notmatch '^\d{1,10}$') {
-            Show-CustomAlert -Message "The ConnectWise ticket number can only contain digits." -Owner $window
             return $false
         }
 
@@ -2859,7 +2840,6 @@ function Get-NewUserRequest {
     # Keep the hints current
     $updateHints = { Update-FormHints }
     $txtDisplayName.Add_TextChanged($updateHints)
-    $txtTicketNumber.Add_TextChanged($updateHints)
     foreach ($box in @($cbInstallSapience, $cbDisableSending8x8ProvisioningTicket, $cbSkipPsaMember, $cbTestMode)) {
         $box.Add_Checked($updateHints)
         $box.Add_Unchecked($updateHints)
@@ -5198,7 +5178,6 @@ try {
     }
     $script:TestEmailAddress = $config.TestMode.Email
     $script:RunSubject = $userInput.displayName
-    $script:TicketNumber = $userInput.ticketNumber
     if ($script:PreviewMode) { Write-StatusMessage -Message "PREVIEW: nothing will be created or changed." -Type WARN }
 
     $psaTokenParameters = @{
@@ -5376,7 +5355,6 @@ try {
     # Step: AD User Creation / Set Attributes
     Write-ProgressStep -StepName 'New User Creation'
 
-    $script:ChangesStarted = $true
     $credentialReady = $true
 
     # Filled in later and shown in the final summary
@@ -6050,6 +6028,9 @@ Work Location Type (Custom Fields): $($MgUser.City)
     $endTime = Get-Date
     $duration = $endTime - $startTime
     Write-StatusMessage "Script completed in $($duration.TotalMinutes.ToString('F2')) minutes" -Type INFO
+
+    # Save the log before the pause, so closing the window here loses nothing
+    Save-RunRecord -Outcome 'Success'
 
     # Give user time to read/copy the summary
     Write-Host "`nPress Enter to exit..." -ForegroundColor Cyan
