@@ -61,6 +61,8 @@ $script:GraphHeaders = $null
                                - Removed the option to add a note to an existing ConnectWise ticket
                                - Removed the start time option; terminations always start right away
                                - Added an option to keep their main license while removing the extra ones
+                               - Fixed inbox rules not being removed because the mailbox was given to Exchange twice
+                               - Licenses that come from groups are waited for, and any license not removed is listed with the reason
                                - Live runs show the same details as Preview before asking for confirmation
                                - Final summary uses the same layout and is always shown, listing every problem from the run
                                - Renamed Test Mode to Skip notifications, moved it under Extras and removed its debug prompt
@@ -2570,7 +2572,8 @@ function Remove-UserInboxRules {
 
     foreach ($rule in $rules) {
         try {
-            Remove-InboxRule -Identity $rule.Identity -Mailbox $MailboxId -Force -Confirm:$false -ErrorAction Stop
+            # RuleIdentity is the rule number alone. Identity includes the mailbox, which Exchange rejects together with -Mailbox.
+            Remove-InboxRule -Identity "$($rule.RuleIdentity)" -Mailbox $MailboxId -Force -Confirm:$false -ErrorAction Stop
             Write-StatusMessage -Message "Removed inbox rule: $($rule.Name)" -Type OK
         } catch {
             Write-StatusMessage -Message "Failed to remove inbox rule '$($rule.Name)': $_" -Type ERROR
@@ -2932,6 +2935,20 @@ function Remove-UserLicenses {
                 $licenseDetails = @($licenseDetails | Where-Object { $_.skuId -notin $Keep.SkuId })
             }
 
+            # A license that comes from a group cannot be removed from the user. It goes away after they leave the group.
+            $statesUri = "https://graph.microsoft.com/v1.0/users/$($User.Id)?`$select=licenseAssignmentStates"
+            $groupLicenses = @()
+            try {
+                $states = @((Invoke-GraphWithRetry -Uri $statesUri).licenseAssignmentStates)
+                $groupLicenses = @($licenseDetails | Where-Object { $_ -and $_.skuId -in @($states | Where-Object assignedByGroup).skuId })
+                $directSkuIds = @($states | Where-Object { -not $_.assignedByGroup }).skuId
+                $licenseDetails = @($licenseDetails | Where-Object { $_ -and ($_.skuId -in $directSkuIds -or $_.skuId -notin $groupLicenses.skuId) })
+            } catch {
+                Write-StatusMessage -Message "Could not check which licenses come from groups: $($_.Exception.Message)" -Type WARN
+            }
+            $failureReasons = @{}
+            $getReason = { param ($Failure) try { ($Failure.ErrorDetails.Message | ConvertFrom-Json -ErrorAction Stop).error.message } catch { $Failure.Exception.Message } }
+
             $failedLicenses = [System.Collections.ArrayList]::new()
 
             # Step 1: Remove Ancillary Licenses
@@ -2945,7 +2962,8 @@ function Remove-UserLicenses {
                     $null = Invoke-RestMethod -Method POST -Uri "https://graph.microsoft.com/v1.0/users/$($User.Id)/assignLicense" -Headers $script:GraphHeaders -Body $licenseBody -ContentType "application/json" -ErrorAction Stop
                     Write-StatusMessage -Message "Removed Ancillary License: $($license.skuPartNumber)" -Type OK
                 } catch {
-                    Write-StatusMessage -Message "Failed to remove Ancillary License $($license.skuPartNumber) - will retry later" -Type WARN
+                    $failureReasons[$license.skuPartNumber] = & $getReason $_
+                    Write-StatusMessage -Message "Failed to remove Ancillary License $($license.skuPartNumber) - will retry later: $($failureReasons[$license.skuPartNumber])" -Type WARN
                     $null = $failedLicenses.Add($license)
                 }
             }
@@ -2961,7 +2979,8 @@ function Remove-UserLicenses {
                     $null = Invoke-RestMethod -Method POST -Uri "https://graph.microsoft.com/v1.0/users/$($User.Id)/assignLicense" -Headers $script:GraphHeaders -Body $licenseBody -ContentType "application/json" -ErrorAction Stop
                     Write-StatusMessage -Message "Removed Primary License: $($license.skuPartNumber)" -Type OK
                 } catch {
-                    Write-StatusMessage -Message "Failed to remove Primary License $($license.skuPartNumber) - will retry later" -Type WARN
+                    $failureReasons[$license.skuPartNumber] = & $getReason $_
+                    Write-StatusMessage -Message "Failed to remove Primary License $($license.skuPartNumber) - will retry later: $($failureReasons[$license.skuPartNumber])" -Type WARN
                     $null = $failedLicenses.Add($license)
                 }
             }
@@ -2989,6 +3008,7 @@ function Remove-UserLicenses {
                             Start-Sleep -Seconds 2
                         } catch {
                             $null = $stillFailed.Add($license)
+                            $failureReasons[$license.skuPartNumber] = & $getReason $_
                             Write-StatusMessage -Message "Failed to remove license $($license.skuPartNumber) on retry" -Type WARN
                         }
                     }
@@ -3012,9 +3032,42 @@ function Remove-UserLicenses {
                 if ($failedLicenses.Count -gt 0) {
                     Write-StatusMessage -Message "The following licenses could not be removed after $MaxRetries attempts:" -Type ERROR
                     foreach ($license in $failedLicenses) {
-                        Write-StatusMessage -Message "- $($license.skuPartNumber)" -Type ERROR
+                        Write-StatusMessage -Message "- $($license.skuPartNumber): $($failureReasons[$license.skuPartNumber])" -Type ERROR
                         $script:failedSteps.Add("License '$($license.skuPartNumber)'")
                     }
+                }
+            }
+
+            # Step 4: Licenses from groups. Entra takes a moment to remove them after the user leaves the group.
+            if ($groupLicenses) {
+                Write-StatusMessage -Message "Waiting for licenses that came from groups to be removed: $($groupLicenses.skuPartNumber -join ', ')" -Type INFO
+                for ($attempt = 1; $attempt -le 12; $attempt++) {
+                    $remaining = @((Invoke-GraphWithRetry -Uri $statesUri).licenseAssignmentStates | Where-Object { $_.assignedByGroup -and $_.skuId -in $groupLicenses.skuId })
+                    if (-not $remaining -or $attempt -eq 12) { break }
+                    Start-Sleep -Seconds 10
+                }
+
+                foreach ($license in $groupLicenses) {
+                    $sources = @($remaining | Where-Object { $_.skuId -eq $license.skuId })
+                    if (-not $sources) {
+                        Write-StatusMessage -Message "Removed license that came from a group: $($license.skuPartNumber)" -Type OK
+                        continue
+                    }
+
+                    foreach ($source in $sources) {
+                        try {
+                            $group = Invoke-GraphWithRetry -Uri "https://graph.microsoft.com/v1.0/groups/$($source.assignedByGroup)?`$select=displayName,groupTypes,onPremisesSyncEnabled"
+                            $groupName = $group.displayName
+                            $reason = if ($group.groupTypes -contains 'DynamicMembership') { 'its members are set by a rule, so change the rule or exclude this user' }
+                            elseif ($group.onPremisesSyncEnabled) { 'it is managed in AD, so the license goes away after the next sync if they were removed there' }
+                            else { 'check that they are no longer a member; Entra can take longer to catch up' }
+                        } catch {
+                            $groupName = $source.assignedByGroup
+                            $reason = 'the group could not be read'
+                        }
+                        Write-StatusMessage -Message "$($license.skuPartNumber) still comes from the group '$groupName': $reason" -Type ERROR
+                    }
+                    $script:failedSteps.Add("License '$($license.skuPartNumber)'")
                 }
             }
 
