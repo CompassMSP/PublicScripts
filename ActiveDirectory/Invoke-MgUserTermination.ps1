@@ -60,6 +60,7 @@ $script:GraphHeaders = $null
                                - The log is saved before the final pause, so closing the window no longer skips it
                                - Removed the option to add a note to an existing ConnectWise ticket
                                - Removed the start time option; terminations always start right away
+                               - Added an option to keep their main license while removing the extra ones
                                - Live runs show the same details as Preview before asking for confirmation
                                - Final summary uses the same layout and is always shown, listing every problem from the run
                                - Renamed Test Mode to Skip notifications, moved it under Extras and removed its debug prompt
@@ -1276,7 +1277,7 @@ function Get-UserTermination {
 
                 <!-- Extras -->
                 <TextBlock Style="{StaticResource SectionTitle}" Text="Extras"/>
-                $(New-FormRow '<StackPanel><CheckBox x:Name="chkOneDriveReadOnly" Content="Make OneDrive read-only"/><CheckBox x:Name="chkCancelMeetings" Content="Cancel meetings they organized" ToolTip="Sends a cancellation to everyone invited. This cannot be undone."/></StackPanel>' '<StackPanel><CheckBox x:Name="chkTestMode" Content="Skip notifications" ToolTip="Sends no Salesforce or Vanta email, and creates no 8x8 ticket. The user is still terminated for real."/><CheckBox x:Name="chkSetOOO" Content="Set an out of office reply"/></StackPanel>')
+                $(New-FormRow '<StackPanel><CheckBox x:Name="chkOneDriveReadOnly" Content="Make OneDrive read-only"/><CheckBox x:Name="chkCancelMeetings" Content="Cancel meetings they organized" ToolTip="Sends a cancellation to everyone invited. This cannot be undone."/><CheckBox x:Name="chkKeepMainLicense" Content="Keep their main license" ToolTip="Keeps the license picked as the main one on the new user form, such as Microsoft 365 E3. Extra licenses are still removed."/></StackPanel>' '<StackPanel><CheckBox x:Name="chkTestMode" Content="Skip notifications" ToolTip="Sends no Salesforce or Vanta email, and creates no 8x8 ticket. The user is still terminated for real."/><CheckBox x:Name="chkSetOOO" Content="Set an out of office reply"/></StackPanel>')
                 <StackPanel Margin="0,0,0,14" Visibility="{Binding IsChecked, ElementName=chkSetOOO, Converter={StaticResource ShowWhenTicked}}">
                     $(New-FormField 'Out of office message (sent to people outside the company)' '<TextBox x:Name="txtOutOfOffice" Height="80" IsEnabled="False" TextWrapping="Wrap" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"/>')
                 </StackPanel>
@@ -1362,6 +1363,7 @@ function Get-UserTermination {
         $txtOutOfOffice.IsEnabled = $false
         $cboDevices.SelectedIndex = 0
         $chkCancelMeetings.IsChecked = $false
+        $chkKeepMainLicense.IsChecked = $false
         Show-StatusMessage -Message "Form has been reset" -Type "Info"
     }
 
@@ -1378,6 +1380,7 @@ function Get-UserTermination {
             SetOOO                  = [bool]$chkSetOOO.IsChecked
             DeviceAction            = @('None', 'Retire', 'Wipe')[[Math]::Max(0, $cboDevices.SelectedIndex)]
             CancelMeetings          = [bool]$chkCancelMeetings.IsChecked
+            KeepMainLicense         = [bool]$chkKeepMainLicense.IsChecked
         }
     }
 
@@ -2217,7 +2220,7 @@ function Remove-UserFromEntraGroups {
         [Parameter()]
         [string]$ExportPath,
 
-        # Stay in groups that assign licenses, for mailboxes that still need one
+        # Stay in groups that assign licenses, when those licenses must be kept
         [Parameter()]
         [switch]$KeepLicensedGroups
     )
@@ -2280,7 +2283,7 @@ function Remove-UserFromEntraGroups {
                     if ($KeepLicensedGroups) {
                         $groupLicenses = Invoke-RestMethod -Method GET -Uri "https://graph.microsoft.com/v1.0/groups/$($group.Id)?`$select=assignedLicenses" -Headers $script:GraphHeaders -ErrorAction Stop
                         if (@($groupLicenses.assignedLicenses).Count -gt 0) {
-                            Write-StatusMessage -Message "Keeping membership of '$($group.DisplayName)': it assigns licenses and the mailbox still needs one" -Type WARN
+                            Write-StatusMessage -Message "Keeping membership of '$($group.DisplayName)': it assigns licenses and those are being kept" -Type WARN
                             continue
                         }
                     }
@@ -2787,7 +2790,15 @@ function Show-TerminationPlan {
             } else { 'none found' }
         )
         'LICENSES'                     = @(
-            if ($blockers) { '! KEPT, because:'; $blockers | ForEach-Object { "!   $_" } } else {
+            if ($Request.KeepMainLicense) {
+                try {
+                    $licensePlan = Get-LicensePlan -UserId $userId -MailboxNeedsLicense:($blockers.Count -gt 0)
+                    if (-not $licensePlan.MainFound) { '! No main license was recognized, so ALL of these will be kept:' }
+                    "Keep          $(if ($licensePlan.Keep) { $licensePlan.Keep.Name -join ', ' } else { 'none' })"
+                    "Remove        $(if ($licensePlan.Remove) { $licensePlan.Remove.Name -join ', ' } else { 'none' })"
+                    if ($blockers) { '! Any other license with Exchange is kept too, because:'; $blockers | ForEach-Object { "!   $_" } }
+                } catch { "! COULD NOT BE READ: $($_.Exception.Message)" }
+            } elseif ($blockers) { '! KEPT, because:'; $blockers | ForEach-Object { "!   $_" } } else {
                 Format-PlanColumns @(& $read { (Invoke-GraphWithRetry -Uri "https://graph.microsoft.com/v1.0/users/$userId/licenseDetails").value.skuPartNumber })
             }
         )
@@ -2800,6 +2811,82 @@ function Show-TerminationPlan {
     Show-Plan -Title $(if ($script:PreviewMode) { 'PREVIEW: nothing has been changed' } else { 'REVIEW: this will be done for REAL' }) -Sections $sections
 }
 
+function Get-MainLicenseName {
+    # Returns the name of a main license, or nothing for an extra one. Same list as "Main license" on the new user form.
+    param ([string]$SkuPartNumber)
+
+    # Spaces and underscores are ignored, because Microsoft uses them inconsistently in these names
+    switch ($SkuPartNumber -replace '[\s_]') {
+        'EXCHANGESTANDARD' { 'Exchange Online (Plan 1)' }
+        'O365BUSINESSESSENTIALS' { 'Microsoft 365 Business Basic' }
+        'SPB' { 'Microsoft 365 Business Premium' }
+        'SPEE3' { 'Microsoft 365 E3' }
+        'SPEE5' { 'Microsoft 365 E5' }
+        'Microsoft365BusinessPremium(noTeams)' { 'Microsoft 365 Business Premium (No Teams)' }
+        'Microsoft365E3(noTeams)' { 'Microsoft 365 E3 (No Teams)' }
+        'Microsoft365E5(noTeams)' { 'Microsoft 365 E5 (No Teams)' }
+    }
+}
+
+function Get-LicensePlan {
+    # Splits the user's licenses into the ones to keep and to remove, for "Keep their main license"
+    param (
+        [Parameter(Mandatory)][string]$UserId,
+
+        # The mailbox is on hold, too large or similar, so every license with Exchange in it must stay
+        [switch]$MailboxNeedsLicense
+    )
+
+    $licenses = @((Invoke-GraphWithRetry -Uri "https://graph.microsoft.com/v1.0/users/$UserId/licenseDetails").value | Where-Object { $_ } | ForEach-Object {
+            $mainName = Get-MainLicenseName -SkuPartNumber $_.skuPartNumber
+            [PSCustomObject]@{
+                SkuId  = $_.skuId
+                Name   = if ($mainName) { $mainName } else { $_.skuPartNumber }
+                IsMain = [bool]$mainName
+                # Almost every license includes the FOUNDATION plan, which does not hold a mailbox
+                HasExchange = @($_.servicePlans.servicePlanName | Where-Object { $_ -like 'EXCHANGE_*' -and $_ -notlike '*FOUNDATION*' }).Count -gt 0
+            }
+        })
+
+    # Without a main license to keep, nothing is removed: an unknown license could be the one they need
+    $mainFound = $licenses.Count -eq 0 -or @($licenses | Where-Object IsMain).Count -gt 0
+    $keep = @($licenses | Where-Object { -not $mainFound -or $_.IsMain -or ($MailboxNeedsLicense -and $_.HasExchange) })
+
+    return [PSCustomObject]@{
+        MainFound = $mainFound
+        Keep      = $keep
+        Remove    = @($licenses | Where-Object { $_.SkuId -notin $keep.SkuId })
+    }
+}
+
+function Set-DirectLicense {
+    # Assigns licenses that come from a group to the user directly, so they survive leaving the group. Returns $false if any failed.
+    param (
+        [Parameter(Mandatory)][string]$UserId,
+        [array]$Licenses
+    )
+
+    $allDirect = $true
+    $states = (Invoke-GraphWithRetry -Uri "https://graph.microsoft.com/v1.0/users/$($UserId)?`$select=licenseAssignmentStates").licenseAssignmentStates
+    foreach ($license in $Licenses) {
+        $assignments = @($states | Where-Object { $_.skuId -eq $license.SkuId })
+        if ($assignments | Where-Object { -not $_.assignedByGroup }) { continue }
+
+        try {
+            $null = Invoke-GraphWithRetry -Method POST -Uri "https://graph.microsoft.com/v1.0/users/$UserId/assignLicense" -Body @{
+                addLicenses    = @(@{ skuId = $license.SkuId; disabledPlans = @($assignments | Select-Object -First 1 | ForEach-Object disabledPlans) })
+                removeLicenses = @()
+            }
+            Write-StatusMessage -Message "$($license.Name) came from a group and is now assigned directly" -Type OK
+        } catch {
+            Write-StatusMessage -Message "Failed to assign $($license.Name) directly, so groups that assign licenses are kept: $_" -Type ERROR
+            $script:failedSteps.Add("Keeping license '$($license.Name)'")
+            $allDirect = $false
+        }
+    }
+    return $allDirect
+}
+
 function Remove-UserLicenses {
     [CmdletBinding()]
     param(
@@ -2810,6 +2897,10 @@ function Remove-UserLicenses {
 
         [Parameter()]
         [string]$ExportPath,
+
+        # Licenses to leave in place
+        [Parameter()]
+        [array]$Keep,
 
         [Parameter()]
         [int]$MaxRetries = 3,
@@ -2836,17 +2927,15 @@ function Remove-UserLicenses {
                 }
             }
 
-            $primaryLicenses = @(
-                "O365_BUSINESS_ESSENTIALS"
-                "SPE_E3"
-                "SPB"
-                "EXCHANGESTANDARD"
-            )
+            if ($Keep) {
+                Write-StatusMessage -Message "Keeping: $($Keep.Name -join ', ')" -Type INFO
+                $licenseDetails = @($licenseDetails | Where-Object { $_.skuId -notin $Keep.SkuId })
+            }
 
             $failedLicenses = [System.Collections.ArrayList]::new()
 
             # Step 1: Remove Ancillary Licenses
-            foreach ($license in ($licenseDetails | Where-Object { $_.skuPartNumber -notin $primaryLicenses })) {
+            foreach ($license in ($licenseDetails | Where-Object { $_ -and -not (Get-MainLicenseName $_.skuPartNumber) })) {
                 try {
                     $licenseBody = @{
                         addLicenses    = @()
@@ -2862,7 +2951,7 @@ function Remove-UserLicenses {
             }
 
             # Step 2: Remove Primary Licenses
-            foreach ($license in ($licenseDetails | Where-Object { $_.skuPartNumber -in $primaryLicenses })) {
+            foreach ($license in ($licenseDetails | Where-Object { $_ -and (Get-MainLicenseName $_.skuPartNumber) })) {
                 try {
                     $licenseBody = @{
                         addLicenses    = @()
@@ -3210,6 +3299,9 @@ function Start-Finalize {
 
         [bool]$SetAutoReply,
 
+        # Names of the licenses kept because of "Keep their main license"
+        [string[]]$KeptLicenses,
+
         # Vanta and Salesforce: $true if sent, $null if Salesforce was not needed. Ticket: the 8x8 ticket number.
         [hashtable]$Notifications = @{},
 
@@ -3239,7 +3331,10 @@ function Start-Finalize {
             if (& $worked 'Session revocation', 'Session cleanup') { 'Sessions      Signed out everywhere' } else { '! They may still be signed in somewhere' }
             if (& $worked 'Entra group*', 'AD group*') { 'Groups        Removed' } else { '! Some groups were not removed' }
             if (& $worked 'Directory role*', 'Eligible*') { 'Admin roles   Removed, if there were any' } else { '! Some admin roles were not removed' }
+            if (-not (& $worked 'Keeping license*')) { '! A license they should keep still depends on a group' }
             if (-not (& $worked 'License removal (skipped*')) { '! Licenses kept, to protect the mailbox' }
+            elseif (-not (& $worked 'License removal (main*')) { '! Licenses all kept, main license not identified' }
+            elseif ($KeptLicenses -and (& $worked 'License*')) { "Licenses      Kept $($KeptLicenses -join ', '). Others removed" }
             elseif (& $worked 'License*') { 'Licenses      Removed' }
             else { '! Some licenses were not removed' }
             if ($PSAMemberDisableResults.Success) { 'ConnectWise   Disabled' }
@@ -3552,6 +3647,18 @@ try {
     # Check this before group removal, because groups can assign licenses too
     Write-StatusMessage -Message "Checking whether the mailbox still needs a license..." -Type INFO
     $licenseBlockers = @(Get-LicenseRemovalBlocker -UserId $MgUser.Id)
+    $keepLicensedGroups = $licenseBlockers.Count -gt 0
+    $licensePlan = $null
+    if ($result.KeepMainLicense) {
+        try {
+            $licensePlan = Get-LicensePlan -UserId $MgUser.Id -MailboxNeedsLicense:($licenseBlockers.Count -gt 0)
+            $keepLicensedGroups = -not $licensePlan.MainFound -or -not (Set-DirectLicense -UserId $MgUser.Id -Licenses $licensePlan.Keep)
+        } catch {
+            Write-StatusMessage -Message "Licenses could not be checked, so all of them are kept: $_" -Type ERROR
+            $licensePlan = $null
+            $keepLicensedGroups = $true
+        }
+    }
 
     # Step: Remove Full Access to managedservices@compassmsp.com
     # The new user script grants this on OfficeLocation; Department is checked as well for older accounts
@@ -3594,7 +3701,7 @@ try {
     Write-ProgressStep -StepName 'Group Removal'
     $groupExportPath = Join-Path $config.Paths.TermExportPath "$($result.InputUser)_Groups_Id.csv"
     Invoke-TerminationStep -StepLabel 'Entra group removal' -StepAction {
-        Remove-UserFromEntraGroups -User $userInfo.selectMgUser -ExportPath $groupExportPath -KeepLicensedGroups:($licenseBlockers.Count -gt 0)
+        Remove-UserFromEntraGroups -User $userInfo.selectMgUser -ExportPath $groupExportPath -KeepLicensedGroups:$keepLicensedGroups
     }
 
     Write-ProgressStep -StepName 'Group Ownership'
@@ -3610,7 +3717,14 @@ try {
     # Step: Remove Licenses
     Write-ProgressStep -StepName 'License Removal'
     $licensePath = Join-Path $config.Paths.TermExportPath "$($result.InputUser)_License_Id.csv"
-    if ($licenseBlockers.Count -gt 0) {
+    if ($licensePlan.MainFound) {
+        Invoke-TerminationStep -StepLabel 'License removal' -StepAction {
+            Remove-UserLicenses -User $userInfo.selectMgUser -ExportPath $licensePath -Keep $licensePlan.Keep
+        }
+    } elseif ($result.KeepMainLicense) {
+        Write-StatusMessage -Message "No licenses were removed, because their main license could not be identified" -Type ERROR
+        $script:failedSteps.Add('License removal (main license not identified)')
+    } elseif ($licenseBlockers.Count -gt 0) {
         Write-StatusMessage -Message "Licenses were NOT removed, because doing so could lose mailbox data:" -Type ERROR
         foreach ($licenseBlocker in $licenseBlockers) {
             Write-StatusMessage -Message "- $licenseBlocker" -Type ERROR
@@ -3764,6 +3878,7 @@ The following user has been terminated. <p> $($userInfo.selectMgUser.DisplayName
         GrantUserOneDriveAccess = "$($result.InputUserOneDriveAccess)".Trim()  # As entered, so a skipped one is reported
         SetOneDriveReadOnly     = [bool]$SetOneDriveReadOnly
         SetAutoReply            = $result.SetOOO
+        KeptLicenses            = @($licensePlan.Keep.Name | Where-Object { $_ })
         ExportPath              = $config.Paths.TermExportPath
         FallbackOwnerGroups     = $ownershipResults.FallbackOwnerGroups
         PSAMemberDisableResults = $PSAMemberDisableResults
