@@ -63,6 +63,7 @@ $script:GraphHeaders = $null
                                - Added an option to keep their main license while removing the extra ones
                                - Fixed inbox rules not being removed because the mailbox was given to Exchange twice
                                - Licenses that come from groups are waited for, and any license not removed is listed with the reason
+                               - Failed license removals are retried for about two minutes instead of 15 seconds
                                - Live runs show the same details as Preview before asking for confirmation
                                - Final summary uses the same layout and is always shown, listing every problem from the run
                                - Renamed Test Mode to Skip notifications, moved it under Extras and removed its debug prompt
@@ -2905,11 +2906,12 @@ function Remove-UserLicenses {
         [Parameter()]
         [array]$Keep,
 
+        # Total attempts per license. With the waits between them, this is about two minutes.
         [Parameter()]
-        [int]$MaxRetries = 3,
+        [int]$MaxRetries = 8,
 
         [Parameter()]
-        [int]$RetryDelaySeconds = 5
+        [int]$RetryDelaySeconds = 20
     )
 
     try {
@@ -2994,7 +2996,7 @@ function Remove-UserLicenses {
                 $stillFailed = [System.Collections.ArrayList]::new()
 
                 while ($failedLicenses.Count -gt 0 -and $remainingRetries -gt 0) {
-                    Write-StatusMessage -Message "Retrying failed removals (attempt $($MaxRetries - $remainingRetries) of $MaxRetries)" -Type INFO
+                    Write-StatusMessage -Message "Retrying failed removals (attempt $($MaxRetries - $remainingRetries + 1) of $MaxRetries)" -Type INFO
 
                     foreach ($license in $failedLicenses) {
                         try {
@@ -3009,7 +3011,7 @@ function Remove-UserLicenses {
                         } catch {
                             $null = $stillFailed.Add($license)
                             $failureReasons[$license.skuPartNumber] = & $getReason $_
-                            Write-StatusMessage -Message "Failed to remove license $($license.skuPartNumber) on retry" -Type WARN
+                            Write-StatusMessage -Message "Failed to remove license $($license.skuPartNumber) on retry: $($failureReasons[$license.skuPartNumber])" -Type WARN
                         }
                     }
 
