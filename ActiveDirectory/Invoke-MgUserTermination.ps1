@@ -49,6 +49,10 @@ $script:GraphHeaders = $null
     ------------------------------------------------------------------------------
     Version    Date         Changes
     -------    ----------  -------------------------------------------------------
+    4.6.0      2027-01-01   Feature Updates:
+                               - Everything about the user is saved to one JSON file before any change. It replaces the CSV exports
+                               - The new user script can import that file to bring the person back
+
     4.5.3      2026-12-30   Feature Updates:
                                - Rebuilt the form to match the new user form, with rarely used settings in a fold-out
                                - The person matched is shown under each email field
@@ -64,6 +68,7 @@ $script:GraphHeaders = $null
                                - Fixed inbox rules not being removed because the mailbox was given to Exchange twice
                                - Licenses that come from groups are waited for, and any license not removed is listed with the reason
                                - Failed license removals are retried for about two minutes instead of 15 seconds
+                               - Mailbox changes are retried for about a minute when Exchange has a temporary problem
                                - Live runs show the same details as Preview before asking for confirmation
                                - Final summary uses the same layout and is always shown, listing every problem from the run
                                - Renamed Test Mode to Skip notifications, moved it under Extras and removed its debug prompt
@@ -1490,13 +1495,7 @@ function Get-TerminationPrerequisites {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
-        [string]$User,
-
-        [Parameter()]
-        [string]$UserPropertiesPath,
-
-        [Parameter()]
-        [string]$ADGroupsPath
+        [string]$User
     )
 
     try {
@@ -1618,8 +1617,6 @@ function Get-TerminationPrerequisites {
             selectDestinationOU     = $DestinationOU
             selectMailbox           = $365Mailbox
             selectMgUser            = $mgUser
-            UserPropertiesPath      = $UserPropertiesPath
-            ADGroupsPath            = $ADGroupsPath
             OnPremisesSyncEnabled   = $($mgUser.OnPremisesSyncEnabled)
             AccountNotLinked        = $AccountNotLinked
         }
@@ -1629,109 +1626,234 @@ function Get-TerminationPrerequisites {
     }
 }
 
-function Export-TerminationBackup {
-    # Saves the user's details before they are cleared. Returns $true if the Entra details were saved.
-    param ([Parameter(Mandatory)][hashtable]$UserInfo)
+function ConvertTo-PlainValue {
+    # Turns an Exchange or AD value into text, a number, true/false or a list of text, so it saves cleanly as JSON
+    param ($Value)
 
-    $UserFromAD = $UserInfo.selectUserFromAD
-    $mgUser = $UserInfo.selectMgUser
-    $UserPropertiesPath = $UserInfo.UserPropertiesPath
-    $ADGroupsPath = $UserInfo.ADGroupsPath
+    if ($null -eq $Value -or $Value -is [bool] -or $Value -is [int] -or $Value -is [long]) { return $Value }
+    if ($Value -is [datetime]) { return $Value.ToString('o') }
+    if ($Value -is [System.Collections.IEnumerable] -and $Value -isnot [string]) { return , @($Value | ForEach-Object { "$_" }) }
+    return "$Value"
+}
 
-    try {
-        # Export AD properties and groups
-        if ($UserFromAD -and ($UserPropertiesPath -or $ADGroupsPath)) {
-            try {
-                # Export user properties
-                if ($UserPropertiesPath) {
-                    Write-StatusMessage -Message "Exporting user properties" -Type INFO
-                    $propertyList = @(
-                        'displayName',
-                        'SamAccountName',
-                        'UserPrincipalName',
-                        'mail',
-                        'proxyAddresses',
-                        'company',
-                        'Title',
-                        'Manager',
-                        'physicalDeliveryOfficeName',
-                        'Department',
-                        'l',
-                        'c',
-                        'facsimileTelephoneNumber',
-                        'mobile',
-                        'telephoneNumber',
-                        'DistinguishedName',
-                        'extensionAttribute1',
-                        'extensionAttribute2',
-                        'extensionAttribute3',
-                        'extensionAttribute4',
-                        'extensionAttribute5',
-                        'extensionAttribute6',
-                        'extensionAttribute7',
-                        'extensionAttribute8',
-                        'extensionAttribute9',
-                        'extensionAttribute10',
-                        'extensionAttribute11',
-                        'extensionAttribute12',
-                        'extensionAttribute13',
-                        'extensionAttribute14',
-                        'extensionAttribute15'
-                    )
-                    $userProperties = Get-ADUser -Identity $UserFromAD.SamAccountName -Properties $propertyList
-                    $userProperties | Select-Object $propertyList | Export-Csv -Path $UserPropertiesPath
-                    Write-StatusMessage -Message "Exported user properties to: $UserPropertiesPath" -Type OK
-                }
+function ConvertTo-PlainObject {
+    param ($InputObject, [string[]]$Properties)
 
-                # Export group memberships
-                if ($ADGroupsPath) {
-                    Write-StatusMessage -Message "Exporting group memberships" -Type INFO
-                    $groups = $UserFromAD.MemberOf | ForEach-Object {
-                        Get-ADGroup -Identity $_ -Properties Name, Description, GroupCategory, GroupScope |
-                        Select-Object Name, Description, GroupCategory, GroupScope, DistinguishedName
-                    }
-                    $groups | Export-Csv -Path $ADGroupsPath
-                    Write-StatusMessage -Message "Exported group memberships to: $ADGroupsPath" -Type OK
-                }
-            } catch {
-                Write-StatusMessage -Message "Failed to export user data: $_" -Type ERROR
-            }
-        }
+    $plain = [ordered]@{}
+    foreach ($property in $Properties) { $plain[$property] = ConvertTo-PlainValue $InputObject.$property }
+    return $plain
+}
 
-        # Back up Entra attributes for users that Disable-GraphUser will clear
-        $EntraAttributesBackedUp = $false
-        if ($mgUser.OnPremisesSyncEnabled -ne $true -and $UserPropertiesPath) {
-            try {
-                Write-StatusMessage -Message "Exporting Entra user properties" -Type INFO
-                $entraProperties = @(
-                    'id', 'displayName', 'userPrincipalName', 'mail', 'proxyAddresses',
-                    'businessPhones', 'mobilePhone', 'faxNumber', 'officeLocation', 'department',
-                    'jobTitle', 'companyName', 'streetAddress', 'city', 'state', 'postalCode',
-                    'country', 'employeeId', 'employeeType'
-                )
-                $entraUri = "https://graph.microsoft.com/v1.0/users/$($mgUser.Id)?`$select=$($entraProperties -join ',')"
-                $entraUser = Invoke-RestMethod -Method GET -Uri $entraUri -Headers $script:GraphHeaders -ErrorAction Stop
+function Get-UserBackup {
+    <#
+        .SYNOPSIS
+            Reads everything about the user that is needed to recreate them. Makes no changes.
+        .NOTES
+            The new user script imports this file. Keep the section names the same in both scripts.
+            Parts that could not be read are listed in 'notSaved'.
+    #>
+    param (
+        [Parameter(Mandatory)][hashtable]$UserInfo,
+        [Parameter(Mandatory)][hashtable]$PsaHeaders,
+        [Parameter(Mandatory)]$Request
+    )
 
-                $entraExport = [ordered]@{}
-                foreach ($entraProperty in $entraProperties) {
-                    $entraExport[$entraProperty] = @($entraUser.$entraProperty) -join ';'
-                }
-
-                # Timestamped so that a re-run cannot overwrite the backup with cleared values
-                $entraExportPath = $UserPropertiesPath -replace '\.csv$', "_Entra_$(Get-Date -Format 'yyyyMMdd-HHmmss').csv"
-                [PSCustomObject]$entraExport | Export-Csv -Path $entraExportPath -ErrorAction Stop
-                $EntraAttributesBackedUp = $true
-                Write-StatusMessage -Message "Exported Entra user properties to: $entraExportPath" -Type OK
-            } catch {
-                Write-StatusMessage -Message "Failed to export Entra user properties: $_" -Type ERROR
-            }
-        }
-
-        return $EntraAttributesBackedUp
-
-    } catch {
-        Exit-Script -Message "Failed to back up the user's details. Nothing was changed: $_" -ExitCode GeneralError
+    $userId = $UserInfo.selectMgUser.Id
+    $userUri = "https://graph.microsoft.com/v1.0/users/$userId"
+    $notSaved = [System.Collections.Generic.List[string]]::new()
+    $backup = [ordered]@{
+        backupType    = 'CompassUser'
+        backupVersion = 1
+        createdAt     = (Get-Date).ToString('o')
+        createdBy     = "$env:USERDOMAIN\$env:USERNAME"
+        scriptVersion = $script:Version
+        userId        = $userId
     }
+
+    # One unreadable part must not lose the rest
+    $save = {
+        param ([string]$Part, [scriptblock]$Read)
+        try {
+            $backup[$Part] = & $Read
+        } catch {
+            $backup[$Part] = $null
+            $notSaved.Add($Part)
+            Write-StatusMessage -Message "Could not read this for the backup: $Part ($($_.Exception.Message))" -Type WARN
+        }
+    }
+
+    & $save 'entra' {
+        $entraProperties = @(
+            'id', 'accountEnabled', 'displayName', 'givenName', 'surname', 'userPrincipalName', 'mail', 'mailNickname', 'otherMails', 'proxyAddresses',
+            'businessPhones', 'mobilePhone', 'faxNumber', 'officeLocation', 'department', 'jobTitle', 'companyName',
+            'streetAddress', 'city', 'state', 'postalCode', 'country', 'usageLocation', 'preferredLanguage', 'preferredDataLocation',
+            'employeeId', 'employeeType', 'employeeHireDate', 'employeeOrgData', 'userType', 'ageGroup', 'passwordPolicies', 'showInAddressList',
+            'createdDateTime', 'onPremisesSyncEnabled', 'onPremisesImmutableId', 'onPremisesSamAccountName', 'onPremisesDistinguishedName',
+            'onPremisesExtensionAttributes', 'licenseAssignmentStates'
+        )
+        Invoke-GraphWithRetry -Uri "$($userUri)?`$select=$($entraProperties -join ',')" | Select-Object $entraProperties
+    }
+    & $save 'manager' {
+        try {
+            Invoke-GraphWithRetry -Uri "$userUri/manager?`$select=id,displayName,userPrincipalName" | Select-Object id, displayName, userPrincipalName
+        } catch {
+            if ([int]$_.Exception.Response.StatusCode -ne 404) { throw }  # 404 means they have no manager
+        }
+    }
+    & $save 'directReports' {
+        , @(Get-GraphItems -Uri "$userUri/directReports?`$select=id,displayName,userPrincipalName" | Select-Object id, displayName, userPrincipalName)
+    }
+    & $save 'licenses' {
+        $states = @((Invoke-GraphWithRetry -Uri "$($userUri)?`$select=licenseAssignmentStates").licenseAssignmentStates)
+        $details = @((Invoke-GraphWithRetry -Uri "$userUri/licenseDetails").value)
+        , @($details | Where-Object { $_ } | ForEach-Object {
+                $license = $_
+                $assignments = @($states | Where-Object { $_.skuId -eq $license.skuId })
+                $direct = @($assignments | Where-Object { -not $_.assignedByGroup })
+                [ordered]@{
+                    skuId            = $license.skuId
+                    skuPartNumber    = $license.skuPartNumber
+                    assignedDirectly = $direct.Count -gt 0
+                    assignedByGroups = @($assignments.assignedByGroup | Where-Object { $_ })
+                    disabledPlans    = @(@($direct + $assignments)[0].disabledPlans | Where-Object { $_ })
+                }
+            })
+    }
+
+    $memberships = { @(Get-GraphItems -Uri "$userUri/memberOf") }
+    & $save 'groups' {
+        , @(& $memberships | Where-Object { $_.'@odata.type' -eq '#microsoft.graph.group' } | ForEach-Object {
+                [ordered]@{
+                    id                 = $_.id
+                    displayName        = $_.displayName
+                    mail               = $_.mail
+                    groupType          = if ($_.groupTypes -contains 'Unified') { 'Unified' } elseif ($_.mailEnabled -and $_.securityEnabled) { 'Mail-Enabled Security' } elseif ($_.securityEnabled) { 'Security' } else { 'Distribution' }
+                    dynamic            = $_.groupTypes -contains 'DynamicMembership'
+                    syncedFromAD       = $_.onPremisesSyncEnabled -eq $true
+                    isAssignableToRole = $_.isAssignableToRole -eq $true
+                }
+            })
+    }
+    & $save 'ownedGroups' {
+        , @(Get-GraphItems -Uri "$userUri/ownedObjects/microsoft.graph.group" | Where-Object { $_.id } | Select-Object id, displayName, mail)
+    }
+    & $save 'adminRoles' {
+        , @(& $memberships | Where-Object { $_.'@odata.type' -eq '#microsoft.graph.directoryRole' } | Select-Object id, displayName, roleTemplateId)
+    }
+    & $save 'eligibleAdminRoles' {
+        , @(Get-UserEligibleRoles -UserId $userId | Select-Object RoleName, roleDefinitionId, directoryScopeId, startDateTime, endDateTime)
+    }
+    & $save 'appAssignments' {
+        , @(Get-GraphItems -Uri "$userUri/appRoleAssignments" | Where-Object { $_.principalType -eq 'User' -and $_.principalId -eq $userId } |
+            Select-Object resourceDisplayName, resourceId, appRoleId)
+    }
+    & $save 'appConsents' {
+        , @(Get-GraphItems -Uri "https://graph.microsoft.com/v1.0/oauth2PermissionGrants?`$filter=principalId eq '$userId'" | Where-Object { $_.principalId -eq $userId } |
+            Select-Object clientId, resourceId, consentType, scope)
+    }
+    & $save 'devices' {
+        , @(Get-GraphItems -Uri "$userUri/ownedDevices" | Where-Object { $_.id } | Select-Object id, deviceId, displayName, operatingSystem, operatingSystemVersion, trustType)
+    }
+
+    & $save 'mailbox' {
+        $mailboxProperties = @(
+            'PrimarySmtpAddress', 'EmailAddresses', 'Alias', 'RecipientTypeDetails', 'ExchangeGuid', 'HiddenFromAddressListsEnabled',
+            'DeliverToMailboxAndForward', 'ForwardingSmtpAddress', 'GrantSendOnBehalfTo', 'LitigationHoldEnabled', 'LitigationHoldDuration', 'InPlaceHolds',
+            'ArchiveStatus', 'ArchiveName', 'RetentionPolicy', 'MaxSendSize', 'MaxReceiveSize', 'MessageCopyForSentAsEnabled', 'MessageCopyForSendOnBehalfEnabled'
+        ) + @(1..15 | ForEach-Object { "CustomAttribute$_" })
+        $mailbox = $UserInfo.selectMailbox
+        $saved = ConvertTo-PlainObject -InputObject $mailbox -Properties $mailboxProperties
+
+        # An address, because the name alone may not be unique later
+        $saved.ForwardingAddress = if ($mailbox.ForwardingAddress) { "$((Get-Recipient -Identity "$($mailbox.ForwardingAddress)" -ErrorAction Stop).PrimarySmtpAddress)" }
+        $saved
+    }
+    & $save 'mailboxPermissions' {
+        $fullAccess = @(Get-MailboxPermission -Identity $userId -ErrorAction Stop | Where-Object { -not $_.IsInherited -and -not $_.Deny -and "$($_.User)" -notlike 'NT AUTHORITY\*' })
+        $sendAs = @(Get-RecipientPermission -Identity $userId -ErrorAction Stop | Where-Object { -not $_.IsInherited -and "$($_.Trustee)" -notlike 'NT AUTHORITY\*' })
+        [ordered]@{
+            fullAccess = @($fullAccess | Where-Object { "$($_.AccessRights)" -match 'FullAccess' } | ForEach-Object { "$($_.User)" })
+            sendAs     = @($sendAs | ForEach-Object { "$($_.Trustee)" })
+        }
+    }
+    & $save 'regionalSettings' {
+        ConvertTo-PlainObject -InputObject (Get-MailboxRegionalConfiguration -Identity $userId -ErrorAction Stop) -Properties 'TimeZone', 'Language', 'DateFormat', 'TimeFormat'
+    }
+    & $save 'autoReply' {
+        ConvertTo-PlainObject -InputObject (Get-MailboxAutoReplyConfiguration -Identity $userId -ErrorAction Stop) -Properties 'AutoReplyState', 'StartTime', 'EndTime', 'ExternalAudience', 'InternalMessage', 'ExternalMessage'
+    }
+    & $save 'inboxRules' {
+        , @(Get-InboxRule -Mailbox $userId -ErrorAction Stop | ForEach-Object {
+                ConvertTo-PlainObject -InputObject $_ -Properties @($_.PSObject.Properties.Name | Where-Object { $_ -notmatch '^(PS|RunspaceId|ObjectState|IsValid)' })
+            })
+    }
+    & $save 'connectWiseMember' {
+        $member = Invoke-ConnectWiseManageAPI -Method 'GET' -Headers $PsaHeaders -Endpoint 'system/members' -Conditions "officeemail='$($UserInfo.selectMgUser.Mail)'"
+        if (-not $member.Success) { throw $member.Error }
+        , @($member.Content)
+    }
+
+    if ($UserInfo.selectUserFromAD) {
+        & $save 'activeDirectory' {
+            $adProperties = @(
+                'displayName', 'GivenName', 'Surname', 'SamAccountName', 'UserPrincipalName', 'mail', 'proxyAddresses', 'company', 'Title', 'Manager',
+                'physicalDeliveryOfficeName', 'Department', 'streetAddress', 'l', 'st', 'postalCode', 'c', 'facsimileTelephoneNumber', 'mobile',
+                'telephoneNumber', 'wWWHomePage', 'Description', 'employeeID', 'DistinguishedName'
+            ) + @(1..15 | ForEach-Object { "extensionAttribute$_" })
+            $adUser = Get-ADUser -Identity $UserInfo.selectUserFromAD.SamAccountName -Properties $adProperties -ErrorAction Stop
+            $saved = ConvertTo-PlainObject -InputObject $adUser -Properties $adProperties
+            $saved.groups = @($UserInfo.selectUserFromAD.MemberOf | ForEach-Object {
+                    ConvertTo-PlainObject -InputObject (Get-ADGroup -Identity $_ -Properties Description -ErrorAction Stop) -Properties 'Name', 'Description', 'GroupCategory', 'GroupScope', 'DistinguishedName'
+                })
+            $saved
+        }
+    }
+
+    # What this termination sets on the mailbox and OneDrive, so that an import can undo it
+    $backup.termination = [ordered]@{
+        mailboxAccessGivenTo  = "$($Request.InputUserFullControl)".Trim()
+        mailForwardedTo       = "$($Request.InputUserFWD)".Trim()
+        oneDriveAccessGivenTo = "$($Request.InputUserOneDriveAccess)".Trim()
+        oneDriveReadOnly      = [bool]$Request.SetOneDriveReadOnly
+        outOfOfficeSet        = [bool]$Request.SetOOO
+    }
+    $backup.notSaved = @($notSaved)
+    return $backup
+}
+
+function Export-TerminationBackup {
+    # Saves the user to one JSON file before anything is changed. Stops the script if that fails.
+    param (
+        [Parameter(Mandatory)][hashtable]$UserInfo,
+        [Parameter(Mandatory)][hashtable]$PsaHeaders,
+        [Parameter(Mandatory)]$Request,
+        [Parameter(Mandatory)][string]$Folder
+    )
+
+    Write-StatusMessage -Message "Saving the user's details, groups, licenses and mailbox settings..." -Type INFO
+    $backup = Get-UserBackup -UserInfo $UserInfo -PsaHeaders $PsaHeaders -Request $Request
+
+    # Timestamped, so that running this again never overwrites a good backup with cleared values
+    $safeName = "$($UserInfo.selectMgUser.UserPrincipalName)" -replace '[^\w@.\-]', '_'
+    $path = Join-Path $Folder "$($safeName)_Backup_$(Get-Date -Format 'yyyyMMdd-HHmmss').json"
+    try {
+        $backup | ConvertTo-Json -Depth 20 -ErrorAction Stop | Set-Content -Path $path -Encoding utf8 -ErrorAction Stop
+        if ((Get-Content -Path $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop).userId -ne $UserInfo.selectMgUser.Id) { throw "The saved file could not be read back" }
+    } catch {
+        Exit-Script -Message "The backup could not be saved to $path. Nothing was changed: $_" -ExitCode GeneralError
+    }
+    Write-StatusMessage -Message "Backup saved to: $path" -Type OK
+
+    # These cannot be read again after this run has removed them
+    $important = @($backup.notSaved | Where-Object { $_ -in @('entra', 'manager', 'licenses', 'groups', 'ownedGroups', 'mailbox', 'activeDirectory') })
+    if ($important) {
+        Write-StatusMessage -Message "The backup is missing: $($important -join ', '). That cannot be restored later." -Type ERROR
+        if ((Read-Host "Terminate anyway? (y/N)") -ne 'y') {
+            Exit-Script -Message "Stopped because the backup was not complete. Nothing was changed." -ExitCode Cancelled
+        }
+    }
+
+    return @{ Path = $path; EntraSaved = 'entra' -notin $backup.notSaved }
 }
 
 function Disable-ADUser {
@@ -1832,28 +1954,15 @@ function Remove-ADUserGroups {
     param(
         [Parameter(Mandatory)]
         [Microsoft.ActiveDirectory.Management.ADUser]
-        $ADUser,
-
-        [Parameter()]
-        [string]$ExportPath
+        $ADUser
     )
 
     try {
         Write-StatusMessage -Message "Starting AD group removal process" -Type INFO
 
-        # Get and export group details if path provided
         $groupDetails = $ADUser.MemberOf | ForEach-Object {
             Get-ADGroup $_ -Properties Name, DistinguishedName
         } | Select-Object Name, DistinguishedName
-
-        if ($ExportPath) {
-            try {
-                $groupDetails | Export-Csv -Path $ExportPath -ErrorAction Stop
-                Write-StatusMessage -Message "Exported user groups to: $ExportPath" -Type OK
-            } catch {
-                Write-StatusMessage -Message "Failed to export user groups" -Type ERROR
-            }
-        }
 
         # Remove from all groups
         foreach ($group in $groupDetails) {
@@ -2069,6 +2178,26 @@ function Remove-UserSessions {
     }
 }
 
+function Invoke-ExchangeWithRetry {
+    # Runs an Exchange change, trying again when Exchange has a temporary problem. Other errors are thrown right away.
+    param (
+        [Parameter(Mandatory)][scriptblock]$Action,
+        [int]$MaxAttempts = 5,
+        [int]$RetryDelaySeconds = 15
+    )
+
+    for ($exchangeAttempt = 1; $true; $exchangeAttempt++) {
+        try {
+            return & $Action
+        } catch {
+            $isTemporary = "$_" -match 'server side error|try again|timed out|timeout|temporar|too busy|throttl|unavailable|too many requests'
+            if (-not $isTemporary -or $exchangeAttempt -ge $MaxAttempts) { throw }
+            Write-StatusMessage -Message "Exchange had a temporary problem, trying again in $RetryDelaySeconds seconds (attempt $($exchangeAttempt + 1) of $MaxAttempts)" -Type WARN
+            Start-Sleep -Seconds $RetryDelaySeconds
+        }
+    }
+}
+
 function Set-TerminatedMailbox {
     [CmdletBinding()]
     param(
@@ -2086,7 +2215,7 @@ function Set-TerminatedMailbox {
         # Disable mailbox forwarding
         Write-StatusMessage -Message "Disabling existing mailbox forwarding" -Type INFO
         try {
-            Set-Mailbox -Identity $Mailbox.Identity -ForwardingAddress $null -ForwardingSmtpAddress $null -ErrorAction Stop
+            Invoke-ExchangeWithRetry { Set-Mailbox -Identity $Mailbox.Identity -ForwardingAddress $null -ForwardingSmtpAddress $null -ErrorAction Stop }
             Write-StatusMessage -Message "Successfully disabled existing forwarding" -Type OK
         } catch {
             Write-StatusMessage -Message "Failed to disable existing mailbox forwarding: $_" -Type ERROR
@@ -2096,7 +2225,7 @@ function Set-TerminatedMailbox {
         # Change mailbox to shared
         Write-StatusMessage -Message "Converting to shared mailbox" -Type INFO
         try {
-            Set-Mailbox -Identity $Mailbox.Identity -Type Shared -ErrorAction Stop
+            Invoke-ExchangeWithRetry { Set-Mailbox -Identity $Mailbox.Identity -Type Shared -ErrorAction Stop }
             Write-StatusMessage -Message "Successfully converted to shared mailbox" -Type OK
         } catch {
             Write-StatusMessage -Message "Failed to convert to shared mailbox: $_" -Type ERROR
@@ -2106,7 +2235,7 @@ function Set-TerminatedMailbox {
         # Set forwarding if specified
         if ($ForwardingAddress) {
             try {
-                $forwardUser = Get-Mailbox $ForwardingAddress -ErrorAction Stop
+                $forwardUser = Invoke-ExchangeWithRetry { Get-Mailbox $ForwardingAddress -ErrorAction Stop }
                 Write-StatusMessage -Message "Setting up forwarding to $($forwardUser.PrimarySmtpAddress)" -Type INFO
 
                 $mailboxParams = @{
@@ -2116,7 +2245,7 @@ function Set-TerminatedMailbox {
                     ErrorAction                = 'Stop'
                 }
 
-                Set-Mailbox @mailboxParams
+                Invoke-ExchangeWithRetry { Set-Mailbox @mailboxParams }
                 Write-StatusMessage -Message "Successfully set up mail forwarding" -Type OK
             } catch {
                 Write-StatusMessage -Message "Failed to set up mail forwarding: $_" -Type ERROR
@@ -2127,7 +2256,7 @@ function Set-TerminatedMailbox {
         # Grant access if specified
         if ($GrantAccessTo) {
             try {
-                $accessUser = Get-Mailbox $GrantAccessTo -ErrorAction Stop
+                $accessUser = Invoke-ExchangeWithRetry { Get-Mailbox $GrantAccessTo -ErrorAction Stop }
                 Write-StatusMessage -Message "Granting full access to $($accessUser.PrimarySmtpAddress)" -Type INFO
 
                 $mailboxPermissionParams = @{
@@ -2139,7 +2268,7 @@ function Set-TerminatedMailbox {
                     ErrorAction     = 'Stop'
                 }
 
-                $null = Add-MailboxPermission @mailboxPermissionParams
+                $null = Invoke-ExchangeWithRetry { Add-MailboxPermission @mailboxPermissionParams }
                 Write-StatusMessage -Message "Successfully granted full access permissions" -Type OK
             } catch {
                 Write-StatusMessage -Message "Failed to grant mailbox permissions: $_" -Type ERROR
@@ -2220,9 +2349,6 @@ function Remove-UserFromEntraGroups {
         [hashtable]
         $User,
 
-        [Parameter()]
-        [string]$ExportPath,
-
         # Stay in groups that assign licenses, when those licenses must be kept
         [Parameter()]
         [switch]$KeepLicensedGroups
@@ -2269,16 +2395,6 @@ function Remove-UserFromEntraGroups {
 
             Write-StatusMessage -Message "Found $($All365Groups.Count) groups to process" -Type INFO
 
-            # Export groups if a path was provided
-            if ($ExportPath) {
-                try {
-                    $All365Groups | Export-Csv -Path $ExportPath -ErrorAction Stop
-                    Write-StatusMessage -Message "Exported user groups to: $ExportPath" -Type OK
-                } catch {
-                    Write-StatusMessage -Message "Failed to export user groups" -Type ERROR
-                }
-            }
-
             foreach ($group in $All365Groups) {
                 Write-StatusMessage -Message "Processing group: $($group.DisplayName)" -Type INFO
 
@@ -2324,9 +2440,6 @@ function Remove-UserGroupOwnership {
         $User,
 
         [Parameter()]
-        [string]$ExportPath,
-
-        [Parameter()]
         [switch]
         $UseFallbackOwner,
 
@@ -2365,16 +2478,6 @@ function Remove-UserGroupOwnership {
             }
 
             Write-StatusMessage -Message "Found $($AllOwnedGroups.Count) owned groups to process" -Type INFO
-
-            # Export if requested
-            if ($ExportPath) {
-                try {
-                    $AllOwnedGroups | Export-Csv -Path $ExportPath -ErrorAction Stop
-                    Write-StatusMessage -Message "Exported owned groups to: $ExportPath" -Type OK
-                } catch {
-                    Write-StatusMessage -Message "Failed to export owned groups" -Type ERROR
-                }
-            }
 
             foreach ($group in $AllOwnedGroups) {
 
@@ -2544,13 +2647,12 @@ function Invoke-TerminationStep {
 function Remove-UserInboxRules {
     <#
         .SYNOPSIS
-            Exports and removes inbox rules, which would otherwise keep running on the shared mailbox.
+            Removes inbox rules, which would otherwise keep running on the shared mailbox.
         .NOTES
             Built-in hidden rules are left alone. Hidden rules that forward or redirect mail are removed.
     #>
     param (
-        [Parameter(Mandatory)][string]$MailboxId,
-        [Parameter(Mandatory)][string]$ExportPath
+        [Parameter(Mandatory)][string]$MailboxId
     )
 
     $visibleRules = @(Get-InboxRule -Mailbox $MailboxId -ErrorAction Stop)
@@ -2564,12 +2666,6 @@ function Remove-UserInboxRules {
         Write-StatusMessage -Message "No inbox rules to remove" -Type INFO
         return
     }
-
-    $rules | Select-Object Name, Enabled, Description, Identity,
-    @{ Name = 'ForwardTo'; Expression = { $_.ForwardTo -join '; ' } },
-    @{ Name = 'RedirectTo'; Expression = { $_.RedirectTo -join '; ' } },
-    @{ Name = 'ForwardAsAttachmentTo'; Expression = { $_.ForwardAsAttachmentTo -join '; ' } } |
-    Export-Csv -Path $ExportPath -ErrorAction Stop
 
     foreach ($rule in $rules) {
         try {
@@ -2647,8 +2743,7 @@ function Get-UserAppAccess {
 
 function Remove-UserAppAccess {
     param (
-        [Parameter(Mandatory)][string]$UserId,
-        [Parameter(Mandatory)][string]$ExportPath
+        [Parameter(Mandatory)][string]$UserId
     )
 
     $appAccess = @(Get-UserAppAccess -UserId $UserId)
@@ -2656,7 +2751,6 @@ function Remove-UserAppAccess {
         Write-StatusMessage -Message "No direct app access to remove" -Type INFO
         return
     }
-    $appAccess | Export-Csv -Path $ExportPath -ErrorAction Stop
 
     foreach ($access in $appAccess) {
         try {
@@ -2800,7 +2894,7 @@ function Show-TerminationPlan {
                     if (-not $licensePlan.MainFound) { '! No main license was recognized, so ALL of these will be kept:' }
                     "Keep          $(if ($licensePlan.Keep) { $licensePlan.Keep.Name -join ', ' } else { 'none' })"
                     "Remove        $(if ($licensePlan.Remove) { $licensePlan.Remove.Name -join ', ' } else { 'none' })"
-                    if ($blockers) { '! Any other license with Exchange is kept too, because:'; $blockers | ForEach-Object { "!   $_" } }
+                    if ($licensePlan.MainFound -and ($licensePlan.Keep | Where-Object { -not $_.IsMain })) { '! An extra license is kept to protect the mailbox, because:'; $blockers | ForEach-Object { "!   $_" } }
                 } catch { "! COULD NOT BE READ: $($_.Exception.Message)" }
             } elseif ($blockers) { '! KEPT, because:'; $blockers | ForEach-Object { "!   $_" } } else {
                 Format-PlanColumns @(& $read { (Invoke-GraphWithRetry -Uri "https://graph.microsoft.com/v1.0/users/$userId/licenseDetails").value.skuPartNumber })
@@ -2837,24 +2931,27 @@ function Get-LicensePlan {
     param (
         [Parameter(Mandatory)][string]$UserId,
 
-        # The mailbox is on hold, too large or similar, so every license with Exchange in it must stay
+        # The mailbox is on hold, too large or similar, so an extra license that covers this must stay
         [switch]$MailboxNeedsLicense
     )
 
     $licenses = @((Invoke-GraphWithRetry -Uri "https://graph.microsoft.com/v1.0/users/$UserId/licenseDetails").value | Where-Object { $_ } | ForEach-Object {
             $mainName = Get-MainLicenseName -SkuPartNumber $_.skuPartNumber
+            $planNames = @($_.servicePlans.servicePlanName)
             [PSCustomObject]@{
                 SkuId  = $_.skuId
                 Name   = if ($mainName) { $mainName } else { $_.skuPartNumber }
                 IsMain = [bool]$mainName
-                # Almost every license includes the FOUNDATION plan, which does not hold a mailbox
-                HasExchange = @($_.servicePlans.servicePlanName | Where-Object { $_ -like 'EXCHANGE_*' -and $_ -notlike '*FOUNDATION*' }).Count -gt 0
+                # Exchange Plan 2 (in E3 and E5) covers holds, archives and large mailboxes. Plan 1 needs the archive add-on for that.
+                HasPlan2   = $planNames -contains 'EXCHANGE_S_ENTERPRISE'
+                HasArchive = @($planNames -like 'EXCHANGE_S_ARCHIVE*').Count -gt 0
             }
         })
 
     # Without a main license to keep, nothing is removed: an unknown license could be the one they need
     $mainFound = $licenses.Count -eq 0 -or @($licenses | Where-Object IsMain).Count -gt 0
-    $keep = @($licenses | Where-Object { -not $mainFound -or $_.IsMain -or ($MailboxNeedsLicense -and $_.HasExchange) })
+    $extraNeeded = $MailboxNeedsLicense -and -not ($licenses | Where-Object { $_.IsMain -and $_.HasPlan2 })
+    $keep = @($licenses | Where-Object { -not $mainFound -or $_.IsMain -or ($extraNeeded -and ($_.HasPlan2 -or $_.HasArchive)) })
 
     return [PSCustomObject]@{
         MainFound = $mainFound
@@ -2899,9 +2996,6 @@ function Remove-UserLicenses {
         [hashtable]
         $User,
 
-        [Parameter()]
-        [string]$ExportPath,
-
         # Licenses to leave in place
         [Parameter()]
         [array]$Keep,
@@ -2922,15 +3016,6 @@ function Remove-UserLicenses {
             $uri = "https://graph.microsoft.com/v1.0/users/$($User.Id)/licenseDetails"
             $response = Invoke-RestMethod -Method GET -Uri $uri -Headers $script:GraphHeaders -ErrorAction Stop
             $licenseDetails = $response.value | Select-Object skuPartNumber, skuId, id
-
-            if ($ExportPath) {
-                try {
-                    $licenseDetails | Export-Csv -Path $ExportPath -ErrorAction Stop
-                    Write-StatusMessage -Message "Exported user licenses to: $ExportPath" -Type OK
-                } catch {
-                    Write-StatusMessage -Message "Failed to export user licenses" -Type ERROR
-                }
-            }
 
             if ($Keep) {
                 Write-StatusMessage -Message "Keeping: $($Keep.Name -join ', ')" -Type INFO
@@ -3340,7 +3425,7 @@ function Start-Finalize {
         [string]$GrantUserOneDriveAccess,
 
         [Parameter()]
-        [string]$ExportPath,
+        [string]$BackupPath,
 
         [Parameter()]
         [array]
@@ -3427,7 +3512,10 @@ function Start-Finalize {
     if ($script:failedSteps.Count -gt 0) {
         $sections['WHAT TO FINISH BY HAND'] = @($script:failedSteps | Select-Object -Unique | ForEach-Object { "! $_" })
     }
-    $sections['BACKUP FILES'] = @($ExportPath)
+    $sections['BACKUP FILE'] = @(
+        $BackupPath
+        'To bring this person back, load it in the new user form with Load JSON.'
+    )
 
     $outcome = if ($script:failedSteps.Count -gt 0) { 'NOT FINISHED, FOLLOW-UP NEEDED' } elseif ($problems) { 'DONE, WITH WARNINGS' } else { 'DONE' }
     Show-Plan -Title "$($outcome): termination of $($User.displayName)" -Sections $sections
@@ -3457,9 +3545,9 @@ $progressSteps = @(
     @{ Name = "Session Cleanup"; Description = "Removing user sessions and devices" }
     @{ Name = "Exchange Tasks"; Description = "Convert to SharedMailbox and setting forwarding/grant acces" }
     @{ Name = "Directory Roles"; Description = "Removing from directory roles" }
-    @{ Name = "Group Removal"; Description = "Removing and exporting Entra/Exchange groups" }
+    @{ Name = "Group Removal"; Description = "Removing Entra/Exchange groups" }
     @{ Name = "Group Ownership"; Description = "Removing group ownership and assigning fallback owner if needed" }
-    @{ Name = "License Removal"; Description = "Removing and exporting Entra licenses" }
+    @{ Name = "License Removal"; Description = "Removing Entra licenses" }
     @{ Name = "Disable ConnectWise PSA Member"; Description = "Disabling ConnectWise PSA member" }
     @{ Name = "Notifications"; Description = "Sending email notifications" }
     @{ Name = "Disconnecting from Exchange and Graph"; Description = "Disconnecting from Exchange and Graph" }
@@ -3560,13 +3648,7 @@ try {
 
     # Step: User Input
     Write-ProgressStep -StepName 'User Input'
-    # Should this be a function in the New User Script?
-    $userPropertiesPath = Join-Path $config.Paths.TermExportPath "$($result.InputUser)_Properties.csv"
-    $adGroupsPath = Join-Path $config.Paths.TermExportPath "$($result.InputUser)_ADGroups.csv"
-    $UserInfo = Get-TerminationPrerequisites `
-        -User $result.InputUser `
-        -UserPropertiesPath $userPropertiesPath `
-        -ADGroupsPath $adGroupsPath
+    $UserInfo = Get-TerminationPrerequisites -User $result.InputUser
 
     # Find Intune devices now, so a wipe is confirmed against the actual list
     $managedDevices = @()
@@ -3611,7 +3693,8 @@ try {
     $salesforceEmailSent = $null
     $8x8TicketResults = $null
 
-    $UserInfo.EntraAttributesBackedUp = Export-TerminationBackup -UserInfo $UserInfo
+    $backupResult = Export-TerminationBackup -UserInfo $UserInfo -PsaHeaders $psaHeaders -Request $result -Folder $config.Paths.TermExportPath
+    $UserInfo.EntraAttributesBackedUp = $backupResult.EntraSaved
 
     # Step: AD Tasks
     # Runs whenever an AD account was found, including one that is not linked to the Entra user
@@ -3670,7 +3753,7 @@ try {
     Write-ProgressStep -StepName 'Exchange Tasks'
 
     Invoke-TerminationStep -StepLabel 'Inbox rule removal' -StepAction {
-        Remove-UserInboxRules -MailboxId $UserInfo.selectMgUser.Id -ExportPath (Join-Path $config.Paths.TermExportPath "$($result.InputUser)_InboxRules_$(Get-Date -Format 'yyyyMMdd-HHmmss').csv")
+        Remove-UserInboxRules -MailboxId $UserInfo.selectMgUser.Id
     }
 
     # Cancellations are sent from the mailbox, so do this before it is converted
@@ -3749,32 +3832,28 @@ try {
         Remove-UserEligibleRoles -UserId $userInfo.selectMgUser.Id
     }
     Invoke-TerminationStep -StepLabel 'App access removal' -StepAction {
-        Remove-UserAppAccess -UserId $userInfo.selectMgUser.Id -ExportPath (Join-Path $config.Paths.TermExportPath "$($result.InputUser)_AppAccess_$(Get-Date -Format 'yyyyMMdd-HHmmss').csv")
+        Remove-UserAppAccess -UserId $userInfo.selectMgUser.Id
     }
 
     # Step: Remove Groups
     Write-ProgressStep -StepName 'Group Removal'
-    $groupExportPath = Join-Path $config.Paths.TermExportPath "$($result.InputUser)_Groups_Id.csv"
     Invoke-TerminationStep -StepLabel 'Entra group removal' -StepAction {
-        Remove-UserFromEntraGroups -User $userInfo.selectMgUser -ExportPath $groupExportPath -KeepLicensedGroups:$keepLicensedGroups
+        Remove-UserFromEntraGroups -User $userInfo.selectMgUser -KeepLicensedGroups:$keepLicensedGroups
     }
 
     Write-ProgressStep -StepName 'Group Ownership'
-    $groupOwnerExportPath = Join-Path $config.Paths.TermExportPath "$($result.InputUser)_GroupsOwnership_Id.csv"
     $ownershipResults = Invoke-TerminationStep -StepLabel 'Group ownership removal' -StepAction {
         Remove-UserGroupOwnership `
             -User $userInfo.selectMgUser `
             -UseFallbackOwner `
-            -FallbackOwnerId $config.Offboarding.FallbackOwnerId `
-            -ExportPath $groupOwnerExportPath
+            -FallbackOwnerId $config.Offboarding.FallbackOwnerId
     }
 
     # Step: Remove Licenses
     Write-ProgressStep -StepName 'License Removal'
-    $licensePath = Join-Path $config.Paths.TermExportPath "$($result.InputUser)_License_Id.csv"
     if ($licensePlan.MainFound) {
         Invoke-TerminationStep -StepLabel 'License removal' -StepAction {
-            Remove-UserLicenses -User $userInfo.selectMgUser -ExportPath $licensePath -Keep $licensePlan.Keep
+            Remove-UserLicenses -User $userInfo.selectMgUser -Keep $licensePlan.Keep
         }
     } elseif ($result.KeepMainLicense) {
         Write-StatusMessage -Message "No licenses were removed, because their main license could not be identified" -Type ERROR
@@ -3787,7 +3866,7 @@ try {
         $script:failedSteps.Add('License removal (skipped to protect the mailbox)')
     } else {
         Invoke-TerminationStep -StepLabel 'License removal' -StepAction {
-            Remove-UserLicenses -User $userInfo.selectMgUser -ExportPath $licensePath
+            Remove-UserLicenses -User $userInfo.selectMgUser
         }
     }
 
@@ -3934,7 +4013,7 @@ The following user has been terminated. <p> $($userInfo.selectMgUser.DisplayName
         SetOneDriveReadOnly     = [bool]$SetOneDriveReadOnly
         SetAutoReply            = $result.SetOOO
         KeptLicenses            = @($licensePlan.Keep.Name | Where-Object { $_ })
-        ExportPath              = $config.Paths.TermExportPath
+        BackupPath              = $backupResult.Path
         FallbackOwnerGroups     = $ownershipResults.FallbackOwnerGroups
         PSAMemberDisableResults = $PSAMemberDisableResults
         Notifications           = @{ Vanta = $vantaEmailSent; Salesforce = $salesforceEmailSent; Ticket = $8x8TicketResults.id }

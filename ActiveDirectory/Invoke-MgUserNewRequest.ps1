@@ -48,6 +48,11 @@ TODO: Add Department Group Mapping on line 3102 at $setDepartmentMappings
     ------------------------------------------------------------------------------
     Version    Date         Changes
     -------    ----------  -------------------------------------------------------
+    4.7.0      2027-01-01   Feature Updates:
+                            - Load JSON accepts the backup file that the termination script saves
+                            - If the old account is still a shared mailbox, it is turned back into a normal user with its
+                              details, licenses and groups. Otherwise a new user is created from the backup
+
     4.6.3      2026-12-30   Feature Updates:
                             - The log is saved before the final pause, so closing the window no longer skips it
                             - Removed the option to add a note to an existing ConnectWise ticket
@@ -1130,7 +1135,7 @@ function Set-AllUserLicenses {
         [Parameter(Mandatory)][object[]]$License
     )
 
-    $body = @{ addLicenses = @($License | ForEach-Object { @{ skuId = $_.SkuId } }); removeLicenses = @() }
+    $body = @{ addLicenses = @($License | ForEach-Object { @{ skuId = $_.SkuId; disabledPlans = @($_.DisabledPlans | Where-Object { $_ }) } }); removeLicenses = @() }
     for ($attempt = 1; $attempt -le 5; $attempt++) {
         try {
             $null = Invoke-GraphWithRetry -Method POST -Uri "https://graph.microsoft.com/v1.0/users/$UserId/assignLicense" -Body $body -RetryNotFound
@@ -1159,6 +1164,348 @@ function Set-AllUserLicenses {
 }
 
 #endregion Run Helpers
+
+
+#region Restore From Backup
+# These read the JSON file the termination script saves. Keep the section names the same in both scripts.
+
+function Invoke-ExchangeWithRetry {
+    # Runs an Exchange change, trying again when Exchange has a temporary problem. Other errors are thrown right away.
+    param (
+        [Parameter(Mandatory)][scriptblock]$Action,
+        [int]$MaxAttempts = 5,
+        [int]$RetryDelaySeconds = 15
+    )
+
+    for ($exchangeAttempt = 1; $true; $exchangeAttempt++) {
+        try {
+            return & $Action
+        } catch {
+            $isTemporary = "$_" -match 'server side error|try again|timed out|timeout|temporar|too busy|throttl|unavailable|too many requests'
+            if (-not $isTemporary -or $exchangeAttempt -ge $MaxAttempts) { throw }
+            Write-StatusMessage -Message "Attempt $exchangeAttempt of $MaxAttempts failed, Exchange had a temporary problem. Trying again in $RetryDelaySeconds seconds" -Type WARN
+            Start-Sleep -Seconds $RetryDelaySeconds
+        }
+    }
+}
+
+function ConvertFrom-UserBackup {
+    # Turns a termination backup into the same layout as a saved form
+    param (
+        [Parameter(Mandatory)]$Backup,
+
+        # The licenses offered as "Main license" on the form
+        [string[]]$MainSkuIds
+    )
+
+    $entra = $Backup.entra
+    # Licenses that only came from a group return with the group
+    $directLicenses = @($Backup.licenses | Where-Object { $_.assignedDirectly })
+    $main = @(@($directLicenses) + @($Backup.licenses) | Where-Object { $_ -and $_.skuId -in $MainSkuIds })[0]
+
+    $timeZone = $Backup.regionalSettings.TimeZone
+    if ($timeZone -eq 'US Mountain Standard Time') { $timeZone = 'US Mountain Standard Time (Arizona)' }
+
+    return [PSCustomObject]@{
+        requiredLicense   = if ($main) { Get-LicenseDisplayName $main.skuPartNumber }
+        ancillaryLicense  = @($directLicenses | Where-Object { $_.skuId -ne $main.skuId } | ForEach-Object { Get-LicenseDisplayName $_.skuPartNumber })
+        displayName       = $entra.displayName
+        userPrincipalName = "$($entra.userPrincipalName)"
+        givenName         = $entra.givenName
+        surname           = $entra.surname
+        mobilePhone       = $entra.mobilePhone
+        businessPhone     = @($entra.businessPhones)[0]
+        faxNumber         = $entra.faxNumber
+        timeZone          = $timeZone
+        usageLocation     = $entra.usageLocation
+        jobTitle          = $entra.jobTitle
+        department        = $entra.department
+        companyName       = $entra.companyName
+        officeLocation    = $entra.officeLocation
+        manager           = $Backup.manager.userPrincipalName
+        employeeId        = $entra.employeeId
+        employeeHireDate  = if ($entra.employeeHireDate) { ([datetime]$entra.employeeHireDate).ToUniversalTime().ToString('yyyy-MM-dd') }
+        streetAddress     = $entra.streetAddress
+        city              = $entra.city
+        state             = $entra.state
+        postalCode        = $entra.postalCode
+        country           = $entra.country
+        installSapience   = @($Backup.groups.displayName) -contains 'SapienceIQ Users'
+    }
+}
+
+function Find-BackupUser {
+    <#
+        .SYNOPSIS
+            Finds the account a backup belongs to, if it still exists. Returns nothing if it is gone.
+        .NOTES
+            Restorable is only true for a shared mailbox, or for a restore on this computer that did not finish.
+            An address can be given to someone else later, so a match on the address alone must also have the same name.
+    #>
+    param ([Parameter(Mandatory)]$Backup)
+
+    $select = 'id,displayName,userPrincipalName,mail,accountEnabled,onPremisesSyncEnabled'
+    $user = $null
+    try {
+        $user = Invoke-GraphWithRetry -Uri "https://graph.microsoft.com/v1.0/users/$($Backup.userId)?`$select=$select"
+    } catch {
+        if ([int]$_.Exception.Response.StatusCode -ne 404) { throw }
+    }
+    if (-not $user) {
+        $address = ConvertTo-ODataValue "$($Backup.entra.userPrincipalName)"
+        $matchingUsers = @((Invoke-GraphWithRetry -Uri "https://graph.microsoft.com/v1.0/users?`$filter=userPrincipalName eq '$address' or mail eq '$address'&`$select=$select").value | Where-Object { $_ })
+        if ($matchingUsers.Count -ne 1 -or $matchingUsers[0].displayName -ne $Backup.entra.displayName) { return }
+        $user = $matchingUsers[0]
+    }
+
+    $mailboxType = $null
+    try {
+        $mailboxType = "$((Get-Mailbox -Identity $user.id -ErrorAction Stop).RecipientTypeDetails)"
+    } catch {
+        if ("$_" -notmatch "couldn't be found|could not be found|ManagementObjectNotFound") { throw }
+    }
+    $skuIds = @((Invoke-GraphWithRetry -Uri "https://graph.microsoft.com/v1.0/users/$($user.id)/licenseDetails").value.skuId | Where-Object { $_ })
+    $markerPath = Get-PendingUserPath $user.id
+    $unfinishedRestore = (Test-Path $markerPath) -and (Get-Content $markerPath -Raw | ConvertFrom-Json).Restore
+
+    return [PSCustomObject]@{
+        Id                = $user.id
+        DisplayName       = $user.displayName
+        UserPrincipalName = $user.userPrincipalName
+        Email             = if ($user.mail) { $user.mail } else { $user.userPrincipalName }
+        SyncedFromAD      = $user.onPremisesSyncEnabled -eq $true
+        SkuIds            = $skuIds
+        Restorable        = [bool]($mailboxType -eq 'SharedMailbox' -or ($mailboxType -and $unfinishedRestore))
+    }
+}
+
+function Get-BackupGroups {
+    # The groups from a backup that the user can be added to again, and the names of those that cannot, with the reason
+    param ([Parameter(Mandatory)]$Backup)
+
+    $savedGroups = @($Backup.groups | Where-Object { $_.id })
+    $current = @{}
+    for ($i = 0; $i -lt $savedGroups.Count; $i += 500) {
+        $ids = @($savedGroups[$i..([Math]::Min($i + 499, $savedGroups.Count - 1))].id)
+        $found = Invoke-GraphWithRetry -Method POST -Uri 'https://graph.microsoft.com/v1.0/directoryObjects/getByIds' -Body @{ ids = $ids; types = @('group') }
+        foreach ($group in $found.value) { $current[$group.id] = $group }
+    }
+
+    $usable = [System.Collections.Generic.List[object]]::new()
+    $notes = [System.Collections.Generic.List[string]]::new()
+    foreach ($saved in $savedGroups) {
+        $group = $current[$saved.id]
+        if (-not $group) { $notes.Add("Group no longer exists: $($saved.displayName)"); continue }
+        if ($group.groupTypes -contains 'DynamicMembership') { continue }  # Members are set by a rule
+        if ($group.onPremisesSyncEnabled) { $notes.Add("Add in AD to the group: $($group.displayName)"); continue }
+
+        $usable.Add([PSCustomObject]@{
+                id                 = $group.id
+                displayName        = $group.displayName
+                mail               = $group.mail
+                isAssignableToRole = [bool]($group.isAssignableToRole -or $saved.isAssignableToRole)
+                groupType          = if ($group.groupTypes -contains 'Unified') { 'Unified' } elseif ($group.mailEnabled -and $group.securityEnabled) { 'Mail-Enabled Security' } elseif ($group.securityEnabled) { 'Security' } else { 'Distribution' }
+            })
+    }
+    return [PSCustomObject]@{ Usable = @($usable | Sort-Object displayName); Notes = @($notes) }
+}
+
+function Get-BackupManualSteps {
+    # What is in the backup but is left for a person to decide or do
+    param (
+        [Parameter(Mandatory)]$Backup,
+
+        # The old account is being restored, not created again
+        [switch]$SameAccount
+    )
+
+    $Backup.adminRoles | Where-Object { $_ } | ForEach-Object { "Admin role: $($_.displayName)" }
+    $Backup.eligibleAdminRoles | Where-Object { $_ } | ForEach-Object { "Eligible admin role: $($_.RoleName)" }
+    $Backup.inboxRules | Where-Object { $_ } | ForEach-Object { "Inbox rule: $($_.Name)" }
+    if (@($Backup.appConsents | Where-Object { $_ }).Count -gt 0) { 'App consents: they will be asked again when they open those apps' }
+    if (@($Backup.directReports | Where-Object { $_ }).Count -gt 0) { "People who reported to them: $(@($Backup.directReports.displayName) -join ', ')" }
+    if (-not $SameAccount) { 'Old mail and OneDrive files are not moved to the new account' }
+    if ($SameAccount -and $Backup.termination.oneDriveReadOnly) { 'OneDrive was made read-only. Unlock it in SharePoint' }
+    if ($SameAccount -and $Backup.termination.oneDriveAccessGivenTo) { "Remove OneDrive access for $($Backup.termination.oneDriveAccessGivenTo)" }
+    if ($Backup.activeDirectory) { "AD account $($Backup.activeDirectory.SamAccountName): enable or recreate it in AD" }
+    $Backup.notSaved | Where-Object { $_ } | ForEach-Object { "Not in the backup, could not be read at the time: $_" }
+}
+
+function Enable-RestoredUser {
+    # Sets a new password, then allows sign-in. Returns $false if they cannot sign in yet.
+    param (
+        [Parameter(Mandatory)][string]$UserId,
+        [Parameter(Mandatory)][string]$Password,
+        [switch]$NoPasswordChange
+    )
+
+    $userUri = "https://graph.microsoft.com/v1.0/users/$UserId"
+    try {
+        # Before enabling, so the old password never works again
+        $null = Invoke-GraphWithRetry -Method PATCH -Uri $userUri -Body @{
+            passwordProfile = @{ forceChangePasswordNextSignIn = -not $NoPasswordChange; password = $Password }
+        }
+        Write-StatusMessage -Message "New password set" -Type OK
+        $null = Invoke-GraphWithRetry -Method PATCH -Uri $userUri -Body @{ accountEnabled = $true }
+        Write-StatusMessage -Message "Account enabled" -Type OK
+        return $true
+    } catch {
+        $reason = if ($_.ErrorDetails.Message) { $_.ErrorDetails.Message } else { $_.Exception.Message }
+        Write-StatusMessage -Message "Could not set a new password and enable the account. Do both in the Entra portal: $reason" -Type ERROR
+        return $false
+    }
+}
+
+function Set-BackupAttributes {
+    # The details the form does not have
+    param (
+        [Parameter(Mandatory)][string]$UserId,
+        [Parameter(Mandatory)]$Backup,
+        [Parameter(Mandatory)][hashtable]$Name
+    )
+
+    $body = @{
+        displayName  = $Name.DisplayName
+        givenName    = $Name.FirstName
+        surname      = $Name.LastName
+        employeeType = $Backup.entra.employeeType  # Replaces the "Disabled on" text, also when it was empty
+    }
+    if ($Backup.entra.preferredLanguage) { $body.preferredLanguage = $Backup.entra.preferredLanguage }
+    if ($Backup.entra.employeeOrgData) { $body.employeeOrgData = $Backup.entra.employeeOrgData }
+
+    try {
+        $null = Invoke-GraphWithRetry -Method PATCH -Uri "https://graph.microsoft.com/v1.0/users/$UserId" -Body $body -RetryNotFound
+        Write-StatusMessage -Message "Restored the name, employee type and language" -Type OK
+    } catch {
+        Write-StatusMessage -Message "Could not restore the name, employee type and language: $($_.Exception.Message)" -Type WARN
+    }
+}
+
+function Restore-SharedMailbox {
+    # Turns the shared mailbox back into a normal one and undoes what the termination set on it
+    param (
+        [Parameter(Mandatory)][string]$UserId,
+        [Parameter(Mandatory)]$Backup,
+        [int]$MaxChecks = 18
+    )
+
+    try {
+        Write-StatusMessage -Message "Converting the shared mailbox back to a user mailbox..." -Type INFO
+        Invoke-ExchangeWithRetry { Set-Mailbox -Identity $UserId -Type Regular -ErrorAction Stop }
+        for ($check = 1; $check -le $MaxChecks; $check++) {
+            $type = "$((Get-Mailbox -Identity $UserId -ErrorAction Stop).RecipientTypeDetails)"
+            if ($type -eq 'UserMailbox') { break }
+            Start-Sleep -Seconds 10
+        }
+        if ($type -eq 'UserMailbox') { Write-StatusMessage -Message "Mailbox converted to a user mailbox" -Type OK }
+        else { Write-StatusMessage -Message "The mailbox still shows as $type. Check it in the Exchange admin center" -Type WARN }
+    } catch {
+        Write-StatusMessage -Message "Could not convert the mailbox to a user mailbox: $_" -Type ERROR
+    }
+
+    try {
+        $mailboxSettings = @{
+            Identity                      = $UserId
+            HiddenFromAddressListsEnabled = [bool]$Backup.mailbox.HiddenFromAddressListsEnabled
+            ForwardingAddress             = if ($Backup.mailbox.ForwardingAddress) { $Backup.mailbox.ForwardingAddress } else { $null }
+            ForwardingSmtpAddress         = if ($Backup.mailbox.ForwardingSmtpAddress) { $Backup.mailbox.ForwardingSmtpAddress } else { $null }
+            DeliverToMailboxAndForward    = [bool]$Backup.mailbox.DeliverToMailboxAndForward
+            ErrorAction                   = 'Stop'
+        }
+        Invoke-ExchangeWithRetry { Set-Mailbox @mailboxSettings }
+        Write-StatusMessage -Message "Address list visibility and forwarding are back to how they were" -Type OK
+    } catch {
+        Write-StatusMessage -Message "Could not restore address list visibility and forwarding: $_" -Type ERROR
+    }
+
+    if ($Backup.termination.outOfOfficeSet) {
+        try {
+            Invoke-ExchangeWithRetry { Set-MailboxAutoReplyConfiguration -Identity $UserId -AutoReplyState Disabled -ErrorAction Stop }
+            Write-StatusMessage -Message "Out of office reply turned off" -Type OK
+        } catch {
+            Write-StatusMessage -Message "Could not turn off the out of office reply: $_" -Type ERROR
+        }
+    }
+
+    # Only the access the termination gave. People who already had access keep it.
+    $givenTo = $Backup.termination.mailboxAccessGivenTo
+    if ($givenTo -and $null -eq $Backup.mailboxPermissions) {
+        Write-StatusMessage -Message "$givenTo may have had mailbox access before the termination, so it was left in place. Remove it if it is not needed" -Type WARN
+    } elseif ($givenTo -and $givenTo -notin $Backup.mailboxPermissions.fullAccess) {
+        try {
+            Invoke-ExchangeWithRetry { $null = Remove-MailboxPermission -Identity $UserId -User $givenTo -AccessRights FullAccess -InheritanceType All -Confirm:$false -ErrorAction Stop }
+            Write-StatusMessage -Message "Removed mailbox access for $givenTo" -Type OK
+        } catch {
+            Write-StatusMessage -Message "Could not remove mailbox access for ${givenTo}: $_" -Type ERROR
+        }
+    }
+}
+
+function Restore-NewMailboxSettings {
+    # For an account that had to be created again: other addresses, custom attributes and who has access
+    param (
+        [Parameter(Mandatory)][string]$UserId,
+        [Parameter(Mandatory)][string]$Email,
+        [Parameter(Mandatory)]$Backup
+    )
+
+    $changes = [System.Collections.Generic.List[object]]::new()
+    foreach ($address in $Backup.mailbox.EmailAddresses) {
+        if ($address -match '^smtp:(.+)$' -and $Matches[1] -ne $Email -and $Matches[1] -notlike '*.onmicrosoft.com') {
+            $changes.Add(@{ Label = "email address $($Matches[1])"; Command = 'Set-Mailbox'; Settings = @{ EmailAddresses = @{ add = "smtp:$($Matches[1])" } } })
+        }
+    }
+    $customAttributes = @{}
+    foreach ($number in 1..14) {  # 15 is set by the BookWithMeId step
+        if ($Backup.mailbox."CustomAttribute$number") { $customAttributes["CustomAttribute$number"] = $Backup.mailbox."CustomAttribute$number" }
+    }
+    if ($customAttributes.Count -gt 0) { $changes.Add(@{ Label = 'custom attributes'; Command = 'Set-Mailbox'; Settings = $customAttributes }) }
+    foreach ($person in $Backup.mailboxPermissions.fullAccess) {
+        if ($person) { $changes.Add(@{ Label = "mailbox access for $person"; Command = 'Add-MailboxPermission'; Settings = @{ User = $person; AccessRights = 'FullAccess'; InheritanceType = 'All' } }) }
+    }
+    foreach ($person in $Backup.mailboxPermissions.sendAs) {
+        if ($person) { $changes.Add(@{ Label = "send as for $person"; Command = 'Add-RecipientPermission'; Settings = @{ Trustee = $person; AccessRights = 'SendAs'; Confirm = $false } }) }
+    }
+
+    foreach ($change in $changes) {
+        $command = $change.Command
+        $settings = $change.Settings
+        try {
+            $null = Invoke-ExchangeWithRetry { & $command -Identity $UserId @settings -ErrorAction Stop }
+            Write-StatusMessage -Message "Restored $($change.Label)" -Type OK
+        } catch {
+            Write-StatusMessage -Message "Could not restore $($change.Label): $_" -Type WARN
+        }
+    }
+}
+
+function Restore-BackupAccess {
+    # Group ownership and apps that were assigned to the user directly
+    param (
+        [Parameter(Mandatory)][string]$UserId,
+        [Parameter(Mandatory)]$Backup
+    )
+
+    $changes = @(
+        $Backup.ownedGroups | Where-Object { $_.id } | ForEach-Object {
+            @{ Label = "ownership of $($_.displayName)"; Uri = "groups/$($_.id)/owners/`$ref"; Body = @{ '@odata.id' = "https://graph.microsoft.com/v1.0/users/$UserId" } }
+        }
+        $Backup.appAssignments | Where-Object { $_.resourceId } | ForEach-Object {
+            @{ Label = "access to the app $($_.resourceDisplayName)"; Uri = "users/$UserId/appRoleAssignments"; Body = @{ principalId = $UserId; resourceId = $_.resourceId; appRoleId = $_.appRoleId } }
+        }
+    )
+    foreach ($change in $changes) {
+        try {
+            $null = Invoke-GraphWithRetry -Method POST -Uri "https://graph.microsoft.com/v1.0/$($change.Uri)" -Body $change.Body
+            Write-StatusMessage -Message "Restored $($change.Label)" -Type OK
+        } catch {
+            if ("$($_.ErrorDetails.Message)" -match 'already exist') { Write-StatusMessage -Message "Already there: $($change.Label)" -Type OK; continue }
+            Write-StatusMessage -Message "Could not restore $($change.Label): $($_.Exception.Message)" -Type WARN
+        }
+    }
+}
+
+#endregion Restore From Backup
 
 
 #region Custom Functions
@@ -1712,7 +2059,7 @@ function Get-NewUserRequest {
                             <StackPanel Margin="0,12,0,0">
                                 $(New-FormRow '<StackPanel><CheckBox x:Name="cbInstallSapience" Content="Install Sapience"/><CheckBox x:Name="cbDisableSending8x8ProvisioningTicket" Content="Do not send the 8x8 ticket"/></StackPanel>' '<StackPanel><CheckBox x:Name="cbSkipPsaMember" Content="Do not create a ConnectWise user" ToolTip="Also skips the ConnectWise activation. Tickets are still created."/><CheckBox x:Name="cbTestMode" Content="Skip notifications" ToolTip="Sends no emails to the manager or Salesforce, and creates no 8x8 or Sapience ticket. The account is still created for real."/></StackPanel>')
                                 <WrapPanel Margin="0,8,0,0">
-                                    <Button x:Name="btnLoadJson" Content="Load JSON" Margin="0,0,8,0"/>
+                                    <Button x:Name="btnLoadJson" Content="Load JSON" ToolTip="Loads a saved form, or a backup from the termination script to bring someone back." Margin="0,0,8,0"/>
                                     <Button x:Name="btnSaveJson" Content="Save JSON"/>
                                 </WrapPanel>
                             </StackPanel>
@@ -1754,7 +2101,29 @@ function Get-NewUserRequest {
     }
 
     # Remembers which user to copy was looked up, so a changed name can never keep the old groups
-    $formState = @{ CheckedFor = $null; Template = $null; GroupsFor = $null; MouseDown = $false; GroupsAtMouseDown = $null }
+    $formState = @{ CheckedFor = $null; Template = $null; GroupsFor = $null; MouseDown = $false; GroupsAtMouseDown = $null; Backup = $null; Existing = $null; BackupNotes = @() }
+
+    function Show-GroupChoices {
+        # Lists groups with a checkbox each. Groups that can hold admin roles start unticked.
+        param ([array]$Groups)
+
+        $pnlGroups.Children.Clear()
+        foreach ($group in $Groups) {
+            $text = [System.Windows.Controls.TextBlock]::new()  # Keeps underscores, which a plain label would hide
+            $text.Text = $group.displayName
+            $text.ToolTip = $group.groupType
+            if ($group.isAssignableToRole) {
+                $text.Text += '  (can hold admin roles)'
+                $text.Foreground = '#E5484D'
+            }
+            $box = [System.Windows.Controls.CheckBox]::new()
+            $box.Content = $text
+            $box.Tag = $group
+            $box.IsChecked = -not $group.isAssignableToRole
+            $box.Add_Click({ Update-FormHints })
+            [void]$pnlGroups.Children.Add($box)
+        }
+    }
 
     function Update-PersonMatch {
         # Shows who the typed name or email matches, and returns the match
@@ -1773,9 +2142,10 @@ function Get-NewUserRequest {
 
     function Update-TemplateMatch {
         # Looks up the user to copy and lists their groups. Returns the problem, or nothing if all is well.
-        $copiesGroups = "$($cboCopyUserOperations.SelectedItem)" -like '*Groups*'
+        # With a backup loaded, the list shows the groups from the backup instead
+        $copiesGroups = -not $formState.Backup -and "$($cboCopyUserOperations.SelectedItem)" -like '*Groups*'
         $userToCopy = $txtUserToCopy.Text.Trim()
-        $pnlGroupsArea.Visibility = if ($copiesGroups -and $userToCopy) { 'Visible' } else { 'Collapsed' }
+        $pnlGroupsArea.Visibility = if ($formState.Backup -or ($copiesGroups -and $userToCopy)) { 'Visible' } else { 'Collapsed' }
         if (-not $userToCopy) { return }
 
         if ($formState.CheckedFor -ne $userToCopy) {
@@ -1783,7 +2153,7 @@ function Get-NewUserRequest {
             $formState.CheckedFor = if ($formState.Template.LookupFailed) { $null } else { $userToCopy }
         }
         if (-not $formState.Template.Found) {
-            $tbGroupCount.Text = 'No groups to show'
+            if (-not $formState.Backup) { $tbGroupCount.Text = 'No groups to show' }
             return "User to copy: $($formState.Template.Text)"
         }
         if (-not $copiesGroups -or $formState.GroupsFor -eq $userToCopy) { return }
@@ -1798,22 +2168,7 @@ function Get-NewUserRequest {
             [System.Windows.Input.Mouse]::OverrideCursor = $null
         }
 
-        $pnlGroups.Children.Clear()
-        foreach ($group in $groups) {
-            $text = [System.Windows.Controls.TextBlock]::new()  # Keeps underscores, which a plain label would hide
-            $text.Text = $group.displayName
-            $text.ToolTip = $group.groupType
-            if ($group.isAssignableToRole) {
-                $text.Text += '  (can hold admin roles)'
-                $text.Foreground = '#E5484D'
-            }
-            $box = [System.Windows.Controls.CheckBox]::new()
-            $box.Content = $text
-            $box.Tag = $group
-            $box.IsChecked = -not $group.isAssignableToRole
-            $box.Add_Click({ Update-FormHints })
-            [void]$pnlGroups.Children.Add($box)
-        }
+        Show-GroupChoices -Groups $groups
         $formState.GroupsFor = $userToCopy
     }
 
@@ -1823,7 +2178,7 @@ function Get-NewUserRequest {
 
     function Update-FormHints {
         # Shows what is still missing, and what is switched on inside the closed fold-outs
-        if ($formState.GroupsFor) { $tbGroupCount.Text = "$(@(Get-SelectedGroups).Count) of $($pnlGroups.Children.Count) groups will be copied" }
+        if ($formState.GroupsFor) { $tbGroupCount.Text = "$(@(Get-SelectedGroups).Count) of $($pnlGroups.Children.Count) groups will be $(if ($formState.Backup) { 'restored' } else { 'copied' })" }
 
         $licenseCount = $lstAncillaryLicenses.SelectedItems.Count
         $expLicenses.Header = if ($licenseCount) { "Extra licenses: $licenseCount selected" } else { 'Extra licenses' }
@@ -1852,6 +2207,25 @@ function Get-NewUserRequest {
         if ($openFileDialog.ShowDialog() -eq "OK") {
             try {
                 $jsonContent = Get-Content -Path $openFileDialog.FileName -Raw | ConvertFrom-Json
+
+                # A backup from the termination script: look for the old account first
+                $backup = $null
+                $backupAccount = $null
+                $backupGroups = $null
+                if ($jsonContent.backupType -eq 'CompassUser') {
+                    $backup = $jsonContent
+                    if (-not $backup.entra.displayName) { throw "This backup does not contain the user's details." }
+                    [System.Windows.Input.Mouse]::OverrideCursor = [System.Windows.Input.Cursors]::Wait
+                    try {
+                        $backupAccount = Find-BackupUser -Backup $backup
+                        $backupGroups = Get-BackupGroups -Backup $backup
+                    } finally {
+                        [System.Windows.Input.Mouse]::OverrideCursor = $null
+                    }
+                    if ($backupAccount.SyncedFromAD) { throw "$($backupAccount.DisplayName) is managed in AD. Enable the account there instead." }
+                    $jsonContent = ConvertFrom-UserBackup -Backup $backup -MainSkuIds @($cboRequiredLicense.Items | ForEach-Object { "$($_.Tag)" })
+                }
+                if ($jsonContent.timeZone -and -not $cboTimeZone.Items.Contains($jsonContent.timeZone)) { [void]$cboTimeZone.Items.Add($jsonContent.timeZone) }
 
                 # Set the required license
                 if ($jsonContent.requiredLicense) {
@@ -1979,8 +2353,30 @@ function Get-NewUserRequest {
                     }
                 }
 
+                if ($jsonContent.usageLocation) { $cboUsageLocation.SelectedValue = $jsonContent.usageLocation }
+
+                $loadedMessage = "JSON file loaded successfully"
+                if ($backup) {
+                    $selectedSkuIds = @($cboRequiredLicense.SelectedItem.Tag) + @($lstAncillaryLicenses.SelectedItems | ForEach-Object { $_.Tag })
+                    $formState.Backup = $backup
+                    $formState.Existing = if ($backupAccount.Restorable) { $backupAccount } else { $null }
+                    $formState.BackupNotes = @(
+                        $backup.licenses | Where-Object { $_.assignedDirectly -and $_.skuId -notin $selectedSkuIds } | ForEach-Object { "License not available on this form: $(Get-LicenseDisplayName $_.skuPartNumber)" }
+                        $backupGroups.Notes
+                    )
+                    Show-GroupChoices -Groups $backupGroups.Usable
+                    $formState.GroupsFor = 'backup'
+
+                    $loadedMessage = "Backup of $($backup.entra.displayName) loaded, saved $(([datetime]$backup.createdAt).ToString('yyyy-MM-dd HH:mm')).`n`n"
+                    $loadedMessage += if ($backupAccount.Restorable) { "Their shared mailbox was found. It will be turned back into a normal user." }
+                    elseif ($backupAccount) { "The account still exists, but it is not a shared mailbox. A new user will be created, and needs a different email address." }
+                    else { "The old account was not found. A new user will be created." }
+                    if ($backup.entra.accountEnabled -eq $false) { $loadedMessage += "`n`nThis backup was made when the account was already disabled. An older backup may have more details." }
+                    $loadedMessage += "`n`nCheck the hire date, licenses and groups before you continue."
+                }
+
                 & $updateMatches
-                Show-CustomAlert -Message "JSON file loaded successfully" -AlertType "Success" -Title "Success" -Owner $window
+                Show-CustomAlert -Message $loadedMessage -AlertType "Success" -Title "Success" -Owner $window
             } catch {
                 Show-CustomAlert -Message "Error loading JSON file: $_" -AlertType "Error" -Title "Error" -Owner $window
             }
@@ -1991,6 +2387,7 @@ function Get-NewUserRequest {
     function Save-JsonData {
         # Get form data using the existing Get-FormData function
         $formDataJSON = Get-FormData
+        'restoreBackup', 'restoreNotes' | ForEach-Object { $formDataJSON.PSObject.Properties.Remove($_) }  # Already in the backup file
 
         if ($cboRequiredLicense.SelectedItem) {
             $formDataJSON.requiredLicense = $cboRequiredLicense.SelectedItem.Content -replace '\s*\(Available:.*\)', ''
@@ -2348,6 +2745,14 @@ function Get-NewUserRequest {
 
     # Function to reset the form
     function Reset-Form {
+        if ($formState.Backup) {
+            $formState.Backup = $null
+            $formState.Existing = $null
+            $formState.BackupNotes = @()
+            $formState.GroupsFor = $null
+            $pnlGroups.Children.Clear()
+            $pnlGroupsArea.Visibility = 'Collapsed'
+        }
         $cboRequiredLicense.SelectedIndex = -1
         $txtDisplayName.Text = ""
         $txtSamAccountName.Text = ""
@@ -2431,6 +2836,8 @@ function Get-NewUserRequest {
             useAccessPass             = [bool]$rbAccessPass.IsChecked
             selectedGroups            = @(Get-SelectedGroups)
             skipPsaMember             = [bool]$cbSkipPsaMember.IsChecked
+            restoreBackup             = $formState.Backup
+            restoreNotes              = @($formState.BackupNotes)
         }
 
         # Store required licenses in an array of objects with DisplayName and SkuId
@@ -2586,9 +2993,9 @@ function Get-NewUserRequest {
             return $false
         }
 
-        # Validate required license availability
+        # Validate required license availability. A restored user may already hold it, which needs no free license.
         $requiredLicenseText = $cboRequiredLicense.SelectedItem.Content
-        if ($requiredLicenseText -match "\(Available:\s*(-?\d+)\)") {
+        if ($cboRequiredLicense.SelectedItem.Tag -notin $formState.Existing.SkuIds -and $requiredLicenseText -match "\(Available:\s*(-?\d+)\)") {
             $availableLicenses = [int]$Matches[1]
             if ($availableLicenses -le 0) {
                 $licenseName = $requiredLicenseText -replace '\s*\(Available:.*\)', ''
@@ -2600,7 +3007,7 @@ function Get-NewUserRequest {
         # Validate ancillary licenses availability
         foreach ($selectedItem in $lstAncillaryLicenses.SelectedItems) {
             $licenseText = $selectedItem.Content
-            if ($licenseText -match "\(Available:\s*(-?\d+)\)") {
+            if ($selectedItem.Tag -notin $formState.Existing.SkuIds -and $licenseText -match "\(Available:\s*(-?\d+)\)") {
                 $availableLicenses = [int]$Matches[1]
                 if ($availableLicenses -le 0) {
                     $licenseName = $licenseText -replace '\s*\(Available:.*\)', ''
@@ -2800,10 +3207,12 @@ function Get-NewUserRequest {
     $txtManager.Add_LostFocus({ $null = Update-PersonMatch -TextBox $txtManager -Label $tbManagerMatch })
     $txtUserToCopy.Add_TextChanged({
             $formState.CheckedFor = $null
-            $formState.GroupsFor = $null
             $tbTemplateMatch.Text = ''
-            $tbGroupCount.Text = 'Groups'
-            $pnlGroups.Children.Clear()
+            if (-not $formState.Backup) {
+                $formState.GroupsFor = $null
+                $tbGroupCount.Text = 'Groups'
+                $pnlGroups.Children.Clear()
+            }
             Update-FormHints
         })
     $updateTemplate = {
@@ -3573,19 +3982,20 @@ function New-ReadablePassword {
 function Confirm-UserCreation {
     # Asks for a final yes. The details are shown by Show-Plan just before this.
     [CmdletBinding()]
-    param ()
+    param ([switch]$Restore)
 
+    $action = if ($Restore) { 'restoring this user' } else { 'user creation' }
     try {
         Write-Host ""
         Write-StatusMessage -Message "Please review the details above carefully" -Type WARN
-        $confirmation = Read-Host "Do you want to proceed with user creation? (Y/N)"
+        $confirmation = Read-Host "Do you want to proceed with $($action)? (Y/N)"
 
         if ($confirmation.ToUpper() -ne 'Y') {
-            Write-StatusMessage -Message "User creation cancelled." -Type WARN
+            Write-StatusMessage -Message "Cancelled $action." -Type WARN
             Exit-Script -Message "Operation cancelled by user" -ExitCode Cancelled
         }
 
-        Write-StatusMessage -Message "User creation confirmed." -Type OK
+        Write-StatusMessage -Message "Confirmed $action." -Type OK
 
     } catch {
         Write-StatusMessage -Message "Error during user creation confirmation: $_" -Type ERROR
@@ -3855,9 +4265,9 @@ function Set-UserLicenses {
                     Write-StatusMessage -Message "Attempting to assign license: $($lic.DisplayName) (Attempt $($retryCount + 1) of $MaxRetries)" -Type INFO
                     # Assign the license
                     $licenseBody = @{
-                        addLicenses    = @(@{ skuId = $lic.SkuId })
+                        addLicenses    = @(@{ skuId = $lic.SkuId; disabledPlans = @($lic.DisabledPlans | Where-Object { $_ }) })
                         removeLicenses = @()
-                    } | ConvertTo-Json -Depth 3
+                    } | ConvertTo-Json -Depth 5
 
                     $uri = "https://graph.microsoft.com/v1.0/users/$($User.Id)/assignLicense"
                     $response = Invoke-RestMethod -Method POST -Uri $uri -Headers $script:GraphHeaders -Body $licenseBody -ContentType "application/json" -ErrorAction Stop
@@ -5036,7 +5446,13 @@ function Start-NewUserFinalize {
             TotalFailed      = 0
         },
         [Parameter()]
-        [hashtable]$ConnectwisePSAUserCreated
+        [hashtable]$ConnectwisePSAUserCreated,
+
+        # The old account was brought back, not created
+        [switch]$Restored,
+
+        # Parts of a backup that a person has to do
+        [string[]]$ManualSteps
     )
 
     Write-StatusMessage -Message "Preparing final summary" -Type INFO
@@ -5059,10 +5475,12 @@ function Start-NewUserFinalize {
     $psa = $ConnectwisePSAUserCreated
     $psaFailed = $false
     $psaLine = if ($psa.Success) {
-        "ConnectWise   Created as $($psa.Content.identifier) (member $($psa.Content.id))"
+        "ConnectWise   $(if ($psa.Existing) { 'Already there' } else { 'Created' }) as $($psa.Content.identifier) (member $($psa.Content.id))"
         if ($psa.EngineerResult -and -not $psa.EngineerResult.Success) { '! ConnectWise primary engineer could not be set' }
     } elseif ($psa.Reason -eq 'SkippedByChoice') {
         'ConnectWise   Skipped, as chosen on the form'
+    } elseif ($psa.Reason -eq 'Inactive') {
+        "! ConnectWise member $($psa.Member) is inactive. Activate it in ConnectWise"
     } elseif ($psa.Reason -eq 'NoTemplateUser') {
         'ConnectWise   Skipped, no user to copy'
     } elseif ($psa.Reason -eq 'NotFound') {
@@ -5110,7 +5528,8 @@ function Start-NewUserFinalize {
             if ($psaFailed) { '! Check ConnectWise. If there is no member, create one by hand and assign the SSO ID.' }
         )
     }
-    Show-Plan -Title "$(if ($problems) { 'DONE, WITH PROBLEMS' } else { 'DONE' }): $($User.displayName) has been created" -Sections $sections
+    if ($ManualSteps) { $sections['NOT RESTORED BY THIS SCRIPT'] = @($ManualSteps | ForEach-Object { "! $_" }) }
+    Show-Plan -Title "$(if ($problems) { 'DONE, WITH PROBLEMS' } else { 'DONE' }): $($User.displayName) has been $(if ($Restored) { 'restored' } else { 'created' })" -Sections $sections
 }
 
 #EndRegion Functions
@@ -5281,15 +5700,42 @@ try {
         $newUserParams.userPrincipalName = $userInput.userPrincipalName
     }
 
-    # Call the New-UserProperties function with the constructed parameters
-    $newUserProperties = New-UserProperties @newUserParams
+    # A backup was loaded: bring back the old account if it is still there as a shared mailbox
+    $backup = $userInput.restoreBackup
+    $restoreAccount = $null
+    if ($backup) {
+        try {
+            $restoreAccount = Find-BackupUser -Backup $backup
+        } catch {
+            Exit-Script -Message "Could not check whether the old account still exists. Nothing was changed: $($_.Exception.Message)" -ExitCode ConnectionError
+        }
+        if ($restoreAccount.SyncedFromAD) { Exit-Script -Message "$($restoreAccount.DisplayName) is managed in AD. Enable the account there instead. Nothing was changed." -ExitCode GeneralError }
+        if (-not $restoreAccount.Restorable) { $restoreAccount = $null }
+    }
+
+    if ($restoreAccount) {
+        # The account keeps the address it has now
+        $nameParts = @($userInput.displayName.Trim() -split '\s+', 2)
+        $newUserProperties = @{
+            FirstName         = if ($userInput.givenName) { $userInput.givenName } else { $nameParts[0] }
+            LastName          = if ($userInput.surname) { $userInput.surname } else { $nameParts[1] }
+            DisplayName       = $userInput.displayName
+            Email             = $restoreAccount.Email
+            userPrincipalName = $restoreAccount.UserPrincipalName
+            ExistingUserId    = $restoreAccount.Id
+        }
+    } else {
+        # Call the New-UserProperties function with the constructed parameters
+        $newUserProperties = New-UserProperties @newUserParams
+    }
     if (-not $newUserProperties) {
         Exit-Script -Message "Failed to create user properties" -ExitCode UserNotFound
     }
+    $manualSteps = @(if ($backup) { $userInput.restoreNotes; Get-BackupManualSteps -Backup $backup -SameAccount:([bool]$restoreAccount) })
 
     # The groups that were ticked on the form
     $copyGroups = @()
-    if ($userInput.userToCopy -and $copyUserGroups) {
+    if ($backup -or ($userInput.userToCopy -and $copyUserGroups)) {
         $copyGroups = @($userInput.selectedGroups)
     }
 
@@ -5302,6 +5748,11 @@ try {
     $requiredGroups = @(Get-ConfigValue 'Onboarding.RequiredGroups' @('All Company', 'Exclaimer - Default'))
     if ($userInput.InstallSapience -eq $true) { $requiredGroups += 'SapienceIQ Users' }
     $allLicenses = @(@($userInput.requiredLicense) + @($userInput.ancillaryLicense) | Where-Object { $_.SkuId })
+    foreach ($license in $allLicenses) {
+        # Apps that were switched off inside a license stay off
+        $savedLicense = $backup.licenses | Where-Object { $_.skuId -eq $license.SkuId } | Select-Object -First 1
+        $license | Add-Member -NotePropertyName DisabledPlans -NotePropertyValue @($savedLicense.disabledPlans | Where-Object { $_ }) -Force
+    }
 
     # A required group that does not exist is skipped later, so say so now
     try {
@@ -5324,23 +5775,28 @@ try {
             "Department    $(& $valueOrDash $userInput.department)"
             "Manager       $(& $valueOrDash $userInput.manager)"
             "Hire date     $(& $valueOrDash $userInput.employeeHireDate)"
-            if ($newUserProperties.ExistingUserId) { '! This account exists already. Its setup will be continued.' }
+            if ($restoreAccount) { '! Their shared mailbox was found. It will be turned back into a normal user.' }
+            elseif ($newUserProperties.ExistingUserId) { '! This account exists already. Its setup will be continued.' }
+            elseif ($backup) { '! No shared mailbox was found for this backup. A new user will be created.' }
+            if ($restoreAccount -and $userInput.userPrincipalName -and $userInput.userPrincipalName -notin @($restoreAccount.Email, $restoreAccount.UserPrincipalName)) { "! The account keeps this address. $($userInput.userPrincipalName) on the form is not used." }
         )
         'ACCOUNT'                                = @(
             "Sign-in       $(if ($userInput.useAccessPass) { "Temporary Access Pass from $($userInput.employeeHireDate)" } elseif ($script:PreviewMode) { 'Password' } else { "Password: $($passwordResult.PlainPassword)" })"
             $allLicenses | ForEach-Object { "License       $($_.DisplayName)" }
+            if ($backup) { "Backup        Saved $(([datetime]$backup.createdAt).ToString('yyyy-MM-dd HH:mm'))" }
             "Copied from   $(& $valueOrDash $templateUser)$(if ($templateUser -and -not $copyUserAttribues) { ' (not the job details or address)' })"
-            "ConnectWise   $(if ($userInput.skipPsaMember) { 'Skipped, as chosen on the form' } elseif ($templateUser) { 'New member, copied from the same user' } else { 'Skipped, no user to copy' })"
+            "ConnectWise   $(if ($userInput.skipPsaMember) { 'Skipped, as chosen on the form' } elseif ($backup) { "Their old member is used if it exists. $(if ($templateUser) { 'If not, a new one is copied' } else { 'If not, none is created' })" } elseif ($templateUser) { 'New member, copied from the same user' } else { 'Skipped, no user to copy' })"
             "Emails        $(if ($script:TestMode) { 'Skipped, as chosen on the form' } else { 'Yes' })"
             "8x8 ticket    $(if ($userInput.Send8x8ProvisioningTicket -and -not $script:TestMode) { 'Yes' } else { 'No' })"
             "Sapience      $(if (-not $userInput.InstallSapience) { 'No' } elseif ($script:TestMode) { 'Yes, but no ticket' } else { 'Yes' })"
         )
         'REQUIRED GROUPS'                        = @(Format-PlanColumns $requiredGroups)
-        "GROUPS TO COPY ($($copyGroups.Count))" = @(
+        "GROUPS TO $(if ($backup) { 'RESTORE' } else { 'COPY' }) ($($copyGroups.Count))" = @(
             if ($copyGroups) { Format-PlanColumns @($copyGroups | ForEach-Object { if ($_.isAssignableToRole) { "! $($_.displayName) (can hold admin roles)" } else { $_.displayName } }) } else { 'none' }
         )
         'PROBLEMS'                               = @(if ($readinessProblems) { $readinessProblems | ForEach-Object { "! $_" } } else { 'none' })
     }
+    if ($manualSteps) { $sections['NOT RESTORED BY THIS SCRIPT'] = @($manualSteps | ForEach-Object { "! $_" }) }
 
     if ($script:PreviewMode) {
         Show-Plan -Title "PREVIEW: nothing has been created" -Sections $sections
@@ -5349,8 +5805,8 @@ try {
         Exit-Script -Message "Preview finished. Nothing was created or changed." -ExitCode Success
     }
 
-    Show-Plan -Title "REVIEW: this will be created for REAL" -Sections $sections
-    Confirm-UserCreation
+    Show-Plan -Title "REVIEW: this will be $(if ($restoreAccount) { 'restored' } else { 'created' }) for REAL" -Sections $sections
+    Confirm-UserCreation -Restore:([bool]$restoreAccount)
 
     # Step: AD User Creation / Set Attributes
     Write-ProgressStep -StepName 'New User Creation'
@@ -5363,7 +5819,21 @@ try {
     $8x8TicketResults = $null
     $sapienceTicketResults = $null
 
-    if ($newUserProperties.ExistingUserId) {
+    if ($restoreAccount) {
+        $newUserId = $restoreAccount.Id
+        Write-StatusMessage -Message "Restoring the existing account $($newUserProperties.Email)" -Type INFO
+
+        # Once the mailbox is converted it no longer looks like a shared mailbox, so remember that this was a restore
+        try {
+            Initialize-RunFolder
+            @{ UserId = $newUserId; Restore = $true; Created = (Get-Date -Format 'yyyy-MM-dd HH:mm') } |
+            ConvertTo-Json | Set-Content -Path (Get-PendingUserPath $newUserId) -Encoding utf8
+        } catch {
+            Write-StatusMessage -Message "Could not save the progress marker. If this run is interrupted it cannot be continued: $_" -Type WARN
+        }
+
+        $credentialReady = Enable-RestoredUser -UserId $newUserId -Password $passwordResult.PlainPassword -NoPasswordChange:([bool]$userInput.useAccessPass)
+    } elseif ($newUserProperties.ExistingUserId) {
         $newUserId = $newUserProperties.ExistingUserId
         Write-StatusMessage -Message "Continuing with the existing account $($newUserProperties.Email)" -Type INFO
 
@@ -5404,6 +5874,7 @@ try {
     }
 
     Set-UserOptionalFields @setUserParams
+    if ($backup) { Set-BackupAttributes -UserId $newUserId -Backup $backup -Name $newUserProperties }
 
     # Set manager
     if ($userInput.manager -or ($templateUserManager -and $copyUserAttribues)) {
@@ -5486,6 +5957,13 @@ try {
         Write-StatusMessage -Message "Mailbox not yet provisioned. Some group operations may fail. Please verify group assignments script completes." -Type WARN
     }
 
+    # The licenses are in place by now, which a user mailbox needs
+    if ($restoreAccount) {
+        Restore-SharedMailbox -UserId $newUserId -Backup $backup
+    } elseif ($backup) {
+        Restore-NewMailboxSettings -UserId $newUserId -Email $newUserProperties.Email -Backup $backup
+    }
+
     # Step: Timezone Assignment
     Write-ProgressStep -StepName 'Set Timezone'
     Write-StatusMessage -Message "Setting Timezone for new user" -Type INFO
@@ -5541,15 +6019,18 @@ try {
         }
 
         # Process copy user groups if selected
-        if ($userInput.userToCopy -and $copyUserGroups) {
-            Write-StatusMessage -Message 'Copy template user groups selected...' -Type INFO
+        $groupSource = if ($backup) { 'the backup' } else { 'template user' }
+        if ($backup -or ($userInput.userToCopy -and $copyUserGroups)) {
+            Write-StatusMessage -Message "Adding groups from $groupSource..." -Type INFO
             try {
                 # Collected and reviewed before the user was created
                 if ($copyGroups.Count -gt 0) {
                     $allFilteredGroups.AddRange($copyGroups)
                     $groupOperationSummary.CopyUserGroups.Count = $copyGroups.Count
                     $groupOperationSummary.CopyUserGroups.Groups = $copyGroups.DisplayName
-                    Write-StatusMessage -Message "Found $($copyGroups.Count) groups from template user" -Type INFO
+                    Write-StatusMessage -Message "Found $($copyGroups.Count) groups from $groupSource" -Type INFO
+                } elseif ($backup) {
+                    Write-StatusMessage -Message 'No groups were selected from the backup' -Type INFO
                 } else {
                     Write-StatusMessage -Message 'No groups found for template user' -Type WARN
                     $groupOperationSummary.CopyUserGroups.Failed += "No groups found for template user"
@@ -5660,6 +6141,7 @@ try {
 
     # Add user to required groups
     Add-UserToRequiredGroups -User $mgUser -Groups $requiredGroups
+    if ($backup) { Restore-BackupAccess -UserId $newUserId -Backup $backup }
 
     # Step: Full Access to managedservices@compassmsp.com
     Write-ProgressStep -StepName 'Managed Service Mailbox Assignment'
@@ -5692,10 +6174,16 @@ try {
 
     Write-ProgressStep -StepName 'Connectwise PSA Member Creation'
 
-    # An interrupted run may already have created the member
+    # An interrupted run may already have created the member, and a returning person may still have their old one
     $existingPSAMember = $null
-    if ($newUserProperties.ExistingUserId -and -not $userInput.skipPsaMember) {
-        $existingPSAMember = Invoke-ConnectWiseManageAPI -Method 'GET' -Headers $psaHeaders -Endpoint 'system/members' -Conditions "officeemail='$($MgUser.Mail)' AND inactiveFlag=false"
+    $inactivePSAMember = $null
+    if (($newUserProperties.ExistingUserId -or $backup) -and -not $userInput.skipPsaMember) {
+        $existingPSAMember = Invoke-ConnectWiseManageAPI -Method 'GET' -Headers $psaHeaders -Endpoint 'system/members' -Conditions "officeemail='$($MgUser.Mail)'$(if (-not $backup) { ' AND inactiveFlag=false' })"
+        if ($backup -and $existingPSAMember.Success) {
+            $activeMembers = @($existingPSAMember.Content | Where-Object { $_ -and -not $_.inactiveFlag })
+            if (-not $activeMembers) { $inactivePSAMember = @($existingPSAMember.Content | Where-Object { $_ })[0] }
+            $existingPSAMember.Content = $activeMembers
+        }
     }
 
     if ($userInput.skipPsaMember) {
@@ -5705,8 +6193,12 @@ try {
         Write-StatusMessage -Message "Could not check for an existing ConnectWise member, so none was created: $($existingPSAMember.Error)" -Type ERROR
         $newPSAMemberResults = @{ Success = $false; Reason = 'LookupFailed'; Error = 'Could not check for an existing member. Check PSA manually.' }
     } elseif ($existingPSAMember.Content) {
-        Write-StatusMessage -Message "ConnectWise member already exists from the earlier run. Check that it was activated." -Type WARN
-        $newPSAMemberResults = @{ Success = $true; Content = @($existingPSAMember.Content)[0] }
+        if ($backup) { Write-StatusMessage -Message "Their ConnectWise member is still active" -Type OK }
+        else { Write-StatusMessage -Message "ConnectWise member already exists from the earlier run. Check that it was activated." -Type WARN }
+        $newPSAMemberResults = @{ Success = $true; Existing = $true; Content = @($existingPSAMember.Content)[0] }
+    } elseif ($inactivePSAMember) {
+        Write-StatusMessage -Message "ConnectWise member $($inactivePSAMember.identifier) is inactive. Activate it in ConnectWise" -Type WARN
+        $newPSAMemberResults = @{ Success = $false; Reason = 'Inactive'; Member = $inactivePSAMember.identifier }
     } elseif (-not $templateData.TemplateUser) {
         Write-StatusMessage -Message "No template user selected. Skipping Connectwise PSA user creation." -Type INFO
         $newPSAMemberResults = @{
@@ -5775,10 +6267,10 @@ try {
         Write-StatusMessage -Message "Sending new user notification email..." -Type INFO
         try {
 
-            $emailSubject = "New Account Ready – $($MgUser.displayName)"
+            $emailSubject = "$(if ($restoreAccount) { 'Account Restored' } else { 'New Account Ready' }) – $($MgUser.displayName)"
             $emailContent = @"
 Hi,<br><br>
-A new account has been provisioned and is ready for $($MgUser.displayName). Please share the credentials below with them directly - $credentialIntro<br><br>
+$(if ($restoreAccount) { 'The previous account has been restored' } else { 'A new account has been provisioned' }) and is ready for $($MgUser.displayName). Please share the credentials below with them directly - $credentialIntro<br><br>
 <strong>Account Details</strong><br>
 Display Name: $($MgUser.displayName)<br>
 Email Address: $($MgUser.Mail)<br>
@@ -6020,6 +6512,8 @@ Work Location Type (Custom Fields): $($MgUser.City)
         AssignedGroupCount        = $groupAddResults.SuccessCount
         GroupOperationSummary     = $groupOperationSummary
         ConnectwisePSAUserCreated = $newPSAMemberResults
+        Restored                  = [bool]$restoreAccount
+        ManualSteps               = $manualSteps
     }
 
     Start-NewUserFinalize @newUserFinalizeParams
@@ -6039,7 +6533,7 @@ Work Location Type (Custom Fields): $($MgUser.City)
     # Clear the progress bar
     Write-Progress -Activity "New User Creation" -Status "Done" -PercentComplete 100
 
-    Exit-Script -Message "$($MgUser.displayName) has been successfully created." -ExitCode Success
+    Exit-Script -Message "$($MgUser.displayName) has been successfully $(if ($restoreAccount) { 'restored' } else { 'created' })." -ExitCode Success
 
 } catch {
     Write-StatusMessage -Message "Script failed: $($_.Exception.Message)" -Type ERROR
